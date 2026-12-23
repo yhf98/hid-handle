@@ -1,898 +1,819 @@
-/*
- * @Author: yaohengfeng 1921934563@qq.com
- * @Date: 2023-01-13 10:58:19
- * @LastEditors: yaohengfneg 1921934563@qq.com
- * @LastEditTime: 2023-09-08 23:24:36
- * @FilePath: \hid-handle\src\export.cc
- * @Description: 对外导出接口
- */
 #include <napi.h>
-#include <node_api.h>
-#include <tuple>
-#include <string.h>
+#include <cstdint>
+#include <cstring>
+#include <string>
 #include <vector>
 
+#include "generic_hid.h"
 #include "hidhandle.h"
 
 using namespace Napi;
-using namespace std;
+
+namespace
+{
+	template <size_t N>
+	void copy_cstr(char (&dst)[N], const std::string &src)
+	{
+		if (N == 0)
+		{
+			return;
+		}
+		std::strncpy(dst, src.c_str(), N - 1);
+		dst[N - 1] = '\0';
+	}
+
+	void append_utf8(std::string &out, uint32_t cp)
+	{
+		if (cp <= 0x7Fu)
+		{
+			out.push_back(static_cast<char>(cp));
+		}
+		else if (cp <= 0x7FFu)
+		{
+			out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+			out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+		}
+		else if (cp <= 0xFFFFu)
+		{
+			out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+			out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+			out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+		}
+		else if (cp <= 0x10FFFFu)
+		{
+			out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+			out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+			out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+			out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+		}
+	}
+
+	std::string wchar_to_utf8(const wchar_t *wstr, size_t max_len)
+	{
+		std::string out;
+		if (!wstr)
+		{
+			return out;
+		}
+		for (size_t i = 0; i < max_len && wstr[i] != L'\0'; ++i)
+		{
+			if constexpr (sizeof(wchar_t) == 2)
+			{
+				uint32_t unit = static_cast<uint16_t>(wstr[i]);
+				if (unit >= 0xD800u && unit <= 0xDBFFu && (i + 1) < max_len)
+				{
+					uint32_t low = static_cast<uint16_t>(wstr[i + 1]);
+					if (low >= 0xDC00u && low <= 0xDFFFu)
+					{
+						uint32_t cp = 0x10000u + (((unit - 0xD800u) << 10) | (low - 0xDC00u));
+						append_utf8(out, cp);
+						++i;
+						continue;
+					}
+				}
+				append_utf8(out, unit);
+			}
+			else
+			{
+				append_utf8(out, static_cast<uint32_t>(wstr[i]));
+			}
+		}
+		return out;
+	}
+
+	int32_t get_int_prop(const Object &obj, const char *key, int32_t fallback = 0)
+	{
+		if (!obj.Has(key))
+		{
+			return fallback;
+		}
+		Value v = obj.Get(key);
+		if (v.IsNumber())
+		{
+			return v.As<Number>().Int32Value();
+		}
+		return fallback;
+	}
+
+	std::string get_str_prop(const Object &obj, const char *key)
+	{
+		if (!obj.Has(key))
+		{
+			return {};
+		}
+		Value v = obj.Get(key);
+		if (v.IsString())
+		{
+			return v.As<String>().Utf8Value();
+		}
+		return {};
+	}
+
+	bool parse_obj_attr_array(
+		Env env,
+		const Value &arrVal,
+		std::vector<obj_attr_t> &out,
+		std::string &err_msg)
+	{
+		if (!arrVal.IsArray())
+		{
+			err_msg = "Array expected";
+			return false;
+		}
+
+		Array arr = arrVal.As<Array>();
+		out.clear();
+		out.reserve(arr.Length());
+
+		for (uint32_t i = 0; i < arr.Length(); i++)
+		{
+			Value item = arr.Get(i);
+			if (!item.IsObject() || item.IsArray() || item.IsNull())
+			{
+				err_msg = "Object expected at array index " + std::to_string(i);
+				return false;
+			}
+
+			Object obj = item.As<Object>();
+			obj_attr_t para;
+			std::memset(&para, 0, sizeof(obj_attr_t));
+
+			para.obj_id = static_cast<unsigned int>(get_int_prop(obj, "obj_id"));
+			para.obj_type = static_cast<unsigned int>(get_int_prop(obj, "obj_type"));
+			copy_cstr(para.obj_name, get_str_prop(obj, "obj_name"));
+			copy_cstr(para.obj_wifi_name, get_str_prop(obj, "obj_wifi_name"));
+			copy_cstr(para.obj_wifi_pass, get_str_prop(obj, "obj_wifi_pass"));
+
+			para.obj_x = static_cast<unsigned int>(get_int_prop(obj, "obj_x"));
+			para.obj_y = static_cast<unsigned int>(get_int_prop(obj, "obj_y"));
+			para.obj_w = static_cast<unsigned int>(get_int_prop(obj, "obj_w"));
+			para.obj_h = static_cast<unsigned int>(get_int_prop(obj, "obj_h"));
+
+			para.obj_opa = static_cast<unsigned char>(get_int_prop(obj, "obj_opa"));
+			para.obj_r = static_cast<unsigned char>(get_int_prop(obj, "obj_r"));
+			para.obj_g = static_cast<unsigned char>(get_int_prop(obj, "obj_g"));
+			para.obj_b = static_cast<unsigned char>(get_int_prop(obj, "obj_b"));
+
+			para.obj_opa_2 = static_cast<unsigned char>(get_int_prop(obj, "obj_opa_2"));
+			para.obj_r_2 = static_cast<unsigned char>(get_int_prop(obj, "obj_r_2"));
+			para.obj_g_2 = static_cast<unsigned char>(get_int_prop(obj, "obj_g_2"));
+			para.obj_b_2 = static_cast<unsigned char>(get_int_prop(obj, "obj_b_2"));
+
+			para.obj_opa_3 = static_cast<unsigned char>(get_int_prop(obj, "obj_opa_3"));
+			para.obj_r_3 = static_cast<unsigned char>(get_int_prop(obj, "obj_r_3"));
+			para.obj_g_3 = static_cast<unsigned char>(get_int_prop(obj, "obj_g_3"));
+			para.obj_b_3 = static_cast<unsigned char>(get_int_prop(obj, "obj_b_3"));
+
+			copy_cstr(para.obj_font_name, get_str_prop(obj, "obj_font_name"));
+			para.obj_font_size = static_cast<unsigned char>(get_int_prop(obj, "obj_font_size"));
+			para.obj_font_r = static_cast<unsigned char>(get_int_prop(obj, "obj_font_r"));
+			para.obj_font_g = static_cast<unsigned char>(get_int_prop(obj, "obj_font_g"));
+			para.obj_font_b = static_cast<unsigned char>(get_int_prop(obj, "obj_font_b"));
+
+			para.obj_val_flag = static_cast<unsigned int>(get_int_prop(obj, "obj_val_flag"));
+			para.obj_is_stock = static_cast<unsigned int>(get_int_prop(obj, "obj_is_stock"));
+
+			para.obj_rise_r = static_cast<unsigned int>(get_int_prop(obj, "obj_rise_r"));
+			para.obj_rise_g = static_cast<unsigned int>(get_int_prop(obj, "obj_rise_g"));
+			para.obj_rise_b = static_cast<unsigned int>(get_int_prop(obj, "obj_rise_b"));
+
+			para.obj_fall_r = static_cast<unsigned int>(get_int_prop(obj, "obj_fall_r"));
+			para.obj_fall_g = static_cast<unsigned int>(get_int_prop(obj, "obj_fall_g"));
+			para.obj_fall_b = static_cast<unsigned int>(get_int_prop(obj, "obj_fall_b"));
+
+			para.obj_range_min = static_cast<unsigned int>(get_int_prop(obj, "obj_range_min"));
+			para.obj_range_max = static_cast<unsigned int>(get_int_prop(obj, "obj_range_max"));
+			para.obj_angle_range = static_cast<unsigned int>(get_int_prop(obj, "obj_angle_range"));
+			para.obj_rotation = static_cast<unsigned int>(get_int_prop(obj, "obj_rotation"));
+			para.obj_width = static_cast<unsigned int>(get_int_prop(obj, "obj_width"));
+			para.obj_progress_interval = static_cast<unsigned int>(get_int_prop(obj, "obj_progress_interval"));
+
+			if (obj.Has("obj_progress_name"))
+			{
+				Value pnVal = obj.Get("obj_progress_name");
+				if (pnVal.IsArray())
+				{
+					Array pnArr = pnVal.As<Array>();
+					for (uint32_t j = 0; j < MAX_OBJ_PROGRESS_LEN && j < pnArr.Length(); j++)
+					{
+						Value elem = pnArr.Get(j);
+						if (elem.IsString())
+						{
+							copy_cstr(para.obj_progress_name[j], elem.As<String>().Utf8Value());
+						}
+					}
+				}
+			}
+
+			if (obj.Has("obj_rule_name"))
+			{
+				Value rnVal = obj.Get("obj_rule_name");
+				if (rnVal.IsArray())
+				{
+					Array rnArr = rnVal.As<Array>();
+					for (uint32_t j = 0; j < MAX_OBJ_RULES_LEN && j < rnArr.Length(); j++)
+					{
+						Value elem = rnArr.Get(j);
+						if (elem.IsString())
+						{
+							copy_cstr(para.obj_rule_name[j], elem.As<String>().Utf8Value());
+						}
+					}
+				}
+			}
+
+			para.obj_point_x_num = static_cast<unsigned int>(get_int_prop(obj, "obj_point_x_num"));
+			para.obj_point_y_num = static_cast<unsigned int>(get_int_prop(obj, "obj_point_y_num"));
+			para.obj_time = static_cast<unsigned int>(get_int_prop(obj, "obj_time"));
+
+			if (obj.Has("obj_var"))
+			{
+				Value varVal = obj.Get("obj_var");
+				if (varVal.IsArray())
+				{
+					Array varArr = varVal.As<Array>();
+					for (uint32_t j = 0; j < MAX_OBJ_VAR_LEN && j < varArr.Length(); j++)
+					{
+						Value elem = varArr.Get(j);
+						if (elem.IsNumber())
+						{
+							para.obj_var[j] = static_cast<unsigned int>(elem.As<Number>().Int32Value());
+						}
+					}
+				}
+			}
+
+			para.obj_event = static_cast<unsigned int>(get_int_prop(obj, "obj_event"));
+			para.obj_action = static_cast<unsigned int>(get_int_prop(obj, "obj_action"));
+
+			copy_cstr(para.obj_data, get_str_prop(obj, "obj_data"));
+			copy_cstr(para.obj_reserve, get_str_prop(obj, "obj_reserve"));
+			copy_cstr(para.obj_url, get_str_prop(obj, "obj_url"));
+			copy_cstr(para.obj_field, get_str_prop(obj, "obj_field"));
+			copy_cstr(para.obj_align_reserve, get_str_prop(obj, "obj_align_reserve"));
+
+			out.push_back(para);
+		}
+
+		(void)env;
+		return true;
+	}
+
+	Promise reject_with_type_error(Env env, const std::string &msg)
+	{
+		Promise::Deferred deferred = Promise::Deferred::New(env);
+		deferred.Reject(TypeError::New(env, msg).Value());
+		return deferred.Promise();
+	}
+
+	class BatchUpdateWorker : public AsyncWorker
+	{
+	public:
+		BatchUpdateWorker(Napi::Env env, std::vector<obj_attr_t> paras)
+			: AsyncWorker(env),
+			  deferred_(Promise::Deferred::New(env)),
+			  paras_(std::move(paras)),
+			  result_(-1) {}
+
+		Promise GetPromise() { return deferred_.Promise(); }
+
+		void Execute() override
+		{
+			result_ = hmi_batch_update_screen_data(paras_);
+		}
+
+		void OnOK() override
+		{
+			if (result_ == 0)
+			{
+				deferred_.Resolve(Number::New(Env(), result_));
+			}
+			else
+			{
+				deferred_.Reject(Error::New(Env(), "Data update error (code " + std::to_string(result_) + ")").Value());
+			}
+		}
+
+		void OnError(const Error &e) override
+		{
+			deferred_.Reject(e.Value());
+		}
+
+	private:
+		Promise::Deferred deferred_;
+		std::vector<obj_attr_t> paras_;
+		int result_;
+	};
+
+	class TestAsyncWorker : public AsyncWorker
+	{
+	public:
+		explicit TestAsyncWorker(Napi::Env env)
+			: AsyncWorker(env),
+			  deferred_(Promise::Deferred::New(env)),
+			  result_(-1) {}
+
+		Promise GetPromise() { return deferred_.Promise(); }
+
+		void Execute() override
+		{
+			result_ = async_test_handle();
+		}
+
+		void OnOK() override
+		{
+			if (result_ == 0)
+			{
+				deferred_.Resolve(String::New(Env(), "Async operation completed"));
+			}
+			else
+			{
+				deferred_.Reject(Error::New(Env(), "Async operation failed").Value());
+			}
+		}
+
+		void OnError(const Error &e) override
+		{
+			deferred_.Reject(e.Value());
+		}
+
+	private:
+		Promise::Deferred deferred_;
+		int result_;
+	};
+
+	class WriteFileWorker : public AsyncWorker
+	{
+	public:
+		WriteFileWorker(Napi::Env env, std::string full_path, std::string file_name, unsigned int file_type)
+			: AsyncWorker(env),
+			  deferred_(Promise::Deferred::New(env)),
+			  full_path_(std::move(full_path)),
+			  file_name_(std::move(file_name)),
+			  file_type_(file_type),
+			  result_(-1) {}
+
+		Promise GetPromise() { return deferred_.Promise(); }
+
+		void Execute() override
+		{
+			result_ = hid_write_file_handle(full_path_.c_str(), file_name_.c_str(), file_type_);
+		}
+
+		void OnOK() override
+		{
+			if (result_ == 0)
+			{
+				deferred_.Resolve(Number::New(Env(), result_));
+			}
+			else
+			{
+				deferred_.Reject(Error::New(Env(), "Write file error (code " + std::to_string(result_) + ")").Value());
+			}
+		}
+
+		void OnError(const Error &e) override
+		{
+			deferred_.Reject(e.Value());
+		}
+
+	private:
+		Promise::Deferred deferred_;
+		std::string full_path_;
+		std::string file_name_;
+		unsigned int file_type_;
+		int result_;
+	};
+
+	class SendWifiWorker : public AsyncWorker
+	{
+	public:
+		SendWifiWorker(Napi::Env env, std::string wifi_name, std::string wifi_password)
+			: AsyncWorker(env),
+			  deferred_(Promise::Deferred::New(env)),
+			  wifi_name_(std::move(wifi_name)),
+			  wifi_password_(std::move(wifi_password)),
+			  result_(-1) {}
+
+		Promise GetPromise() { return deferred_.Promise(); }
+
+		void Execute() override
+		{
+			result_ = hmi_send_wifi_info_handle(wifi_name_.c_str(), wifi_password_.c_str());
+		}
+
+		void OnOK() override
+		{
+			if (result_ == 0)
+			{
+				deferred_.Resolve(Number::New(Env(), result_));
+			}
+			else
+			{
+				deferred_.Reject(Error::New(Env(), "Send Wi-Fi info error (code " + std::to_string(result_) + ")").Value());
+			}
+		}
+
+		void OnError(const Error &e) override
+		{
+			deferred_.Reject(e.Value());
+		}
+
+	private:
+		Promise::Deferred deferred_;
+		std::string wifi_name_;
+		std::string wifi_password_;
+		int result_;
+	};
+
+	void EnvCleanupHook(void * /*arg*/)
+	{
+		hidhandle_generic::CloseAllNativeDevices();
+		hid_cleanup_all();
+	}
+} // namespace
 
 Value HidWriteFileHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 3 || !info[0].IsString() || !info[1].IsString() || !info[2].IsNumber())
+	{
+		TypeError::New(env, "Expected (fullPath: string, fileName: string, fileType: number)").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    string arg0 = info[0].As<String>();
-    string arg1 = info[1].As<String>();
-    int arg2 = info[2].As<Number>().Int32Value();
+	std::string arg0 = info[0].As<String>().Utf8Value();
+	std::string arg1 = info[1].As<String>().Utf8Value();
+	unsigned int arg2 = static_cast<unsigned int>(info[2].As<Number>().Int32Value());
 
-    const auto res = hid_write_file_handle(arg0.c_str(), arg1.c_str(), arg2);
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = hid_write_file_handle(arg0.c_str(), arg1.c_str(), arg2);
+	return Number::New(env, res);
 }
 
 Value HidWriteBuffHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 3 || (!info[0].IsString() && !info[0].IsBuffer()) || !info[1].IsNumber() || !info[2].IsNumber())
+	{
+		TypeError::New(env, "Expected (buff: string | Buffer, length: number, fileType: number)").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    string arg0 = info[0].As<String>();
-    const unsigned int arg1 = info[1].As<Number>().Int32Value();
-    unsigned int arg2 = info[2].As<Number>().Int32Value();
+	int32_t req_len = info[1].As<Number>().Int32Value();
+	if (req_len < 0)
+	{
+		TypeError::New(env, "Buffer length must be non-negative").ThrowAsJavaScriptException();
+		return env.Null();
+	}
+	unsigned int file_type = static_cast<unsigned int>(info[2].As<Number>().Int32Value());
 
-    const auto res = hid_write_buff_handle((unsigned char *)arg0.c_str(), arg1, arg2);
-    Number result = Number::New(env, res);
+	if (info[0].IsBuffer())
+	{
+		Buffer<uint8_t> buf = info[0].As<Buffer<uint8_t>>();
+		size_t clamped = static_cast<size_t>(req_len) < buf.Length() ? static_cast<size_t>(req_len) : buf.Length();
+		const int res = hid_write_buff_handle(buf.Data(), static_cast<unsigned int>(clamped), file_type);
+		return Number::New(env, res);
+	}
 
-    return result;
+	std::string str = info[0].As<String>().Utf8Value();
+	size_t clamped = static_cast<size_t>(req_len) < str.size() ? static_cast<size_t>(req_len) : str.size();
+	std::vector<unsigned char> bytes(str.begin(), str.begin() + static_cast<std::ptrdiff_t>(clamped));
+	const int res = hid_write_buff_handle(bytes.empty() ? nullptr : bytes.data(), static_cast<unsigned int>(bytes.size()), file_type);
+	return Number::New(env, res);
 }
 
 Value hidIOControlHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 4 || !info[0].IsNumber() || !info[1].IsString() || !info[2].IsString() || !info[3].IsNumber())
+	{
+		TypeError::New(env, "Expected (cmd: number, fileName: string, reserve: string, reserveLen: number)").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    unsigned int arg0 = info[0].As<Number>().Int32Value();
-    string arg1 = info[1].As<String>();
-    string arg2 = info[2].As<String>();
-    unsigned int arg3 = info[3].As<Number>().Int32Value();
+	unsigned int arg0 = static_cast<unsigned int>(info[0].As<Number>().Int32Value());
+	std::string arg1 = info[1].As<String>().Utf8Value();
+	std::string arg2 = info[2].As<String>().Utf8Value();
+	int32_t req_len = info[3].As<Number>().Int32Value();
+	if (req_len < 0)
+	{
+		TypeError::New(env, "reserveLen must be non-negative").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    char *cstr = new char[arg2.size() + 1];
-    std::copy(arg2.begin(), arg2.end(), cstr);
-    cstr[arg2.size()] = '\0';
+	size_t alloc_len = static_cast<size_t>(req_len) > arg2.size() ? static_cast<size_t>(req_len) : arg2.size();
+	std::vector<char> cstr(alloc_len + 1, '\0');
+	std::memcpy(cstr.data(), arg2.data(), arg2.size());
 
-    const auto res = hid_io_control_handle(arg0, arg1.c_str(), cstr, arg3);
-    Number result = Number::New(env, res);
-
-    delete[] cstr;
-
-    return result;
+	const int res = hid_io_control_handle(arg0, arg1.c_str(), cstr.data(), static_cast<unsigned int>(req_len));
+	return Number::New(env, res);
 }
 
 Value hmiSendWifiInfoHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString())
+	{
+		TypeError::New(env, "Expected (wifiName: string, wifiPassword: string)").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    string wifiName = info[0].As<String>();
-    string wifiPassword = info[1].As<String>();
+	std::string wifiName = info[0].As<String>().Utf8Value();
+	std::string wifiPassword = info[1].As<String>().Utf8Value();
 
-    const auto res = hmi_send_wifi_info_handle(wifiName.c_str(), wifiPassword.c_str());
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = hmi_send_wifi_info_handle(wifiName.c_str(), wifiPassword.c_str());
+	return Number::New(env, res);
 }
 
 Value generateUIHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 4 || !info[0].IsArray() || !info[1].IsString() || !info[2].IsString() || !info[3].IsString())
+	{
+		TypeError::New(env, "Expected (elements: ObjAttr[], pkgPath: string, wifiName: string, wifiPwd: string)").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    if (info.Length() < 1 || !info[0].IsArray())
-    {
-        TypeError::New(env, "Array expected").ThrowAsJavaScriptException();
-        return env.Null();
-    }
+	std::vector<obj_attr_t> vec_obj_attr_t;
+	std::string err_msg;
+	if (!parse_obj_attr_array(env, info[0], vec_obj_attr_t, err_msg))
+	{
+		TypeError::New(env, err_msg).ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    Array objAttrTs = info[0].As<Array>();
+	std::string pkgPath = info[1].As<String>().Utf8Value();
+	std::string wifiName = info[2].As<String>().Utf8Value();
+	std::string wifiPwd = info[3].As<String>().Utf8Value();
 
-    string pkgPath = info[1].As<String>();
-    string wifiName = info[2].As<String>();
-    string wifiPwd = info[3].As<String>();
-
-    printf("\n\n--11--\n\n");
-
-    vector<obj_attr_t> vec_obj_attr_t;
-
-    for (uint32_t i = 0; i < objAttrTs.Length(); i++)
-    {
-        Value value = objAttrTs.Get(i);
-        Object objAttrT = value.As<Object>();
-
-        if (!objAttrT.IsObject())
-        {
-            TypeError::New(env, "Object expected").ThrowAsJavaScriptException();
-            return env.Null();
-        }
-
-        obj_attr_t para;
-        memset(&para, 0, sizeof(obj_attr_t));
-
-        // 对象id,要唯一
-        para.obj_id = objAttrT.Get("obj_id").As<Number>().Int32Value();
-        // UI类型
-        para.obj_type = objAttrT.Get("obj_type").As<Number>().Int32Value();
-        // 对象名字,唯一
-        std::string obj_name = objAttrT.Get("obj_name").As<String>();
-        strcpy_s(para.obj_name, obj_name.c_str());
-
-        // Wifi 名称
-        std::string obj_wifi_name = objAttrT.Get("obj_wifi_name").As<String>();
-        strcpy_s(para.obj_wifi_name, obj_wifi_name.c_str());
-        // Wifi 密码
-        std::string obj_wifi_pass = objAttrT.Get("obj_wifi_pass").As<String>();
-        strcpy_s(para.obj_wifi_pass, obj_wifi_pass.c_str());
-
-        // 横向起点坐标
-        para.obj_x = objAttrT.Get("obj_x").As<Number>().Int32Value();
-        // 纵向起点坐标
-        para.obj_y = objAttrT.Get("obj_y").As<Number>().Int32Value();
-        // 宽度
-        para.obj_w = objAttrT.Get("obj_w").As<Number>().Int32Value();
-        // 高度
-        para.obj_h = objAttrT.Get("obj_h").As<Number>().Int32Value();
-        // 主透明度/颜色
-        para.obj_opa = objAttrT.Get("obj_opa").As<Number>().Int32Value();
-        para.obj_r = objAttrT.Get("obj_r").As<Number>().Int32Value();
-        para.obj_g = objAttrT.Get("obj_g").As<Number>().Int32Value();
-        para.obj_b = objAttrT.Get("obj_b").As<Number>().Int32Value();
-        // 次透明度/颜色
-        para.obj_opa_2 = objAttrT.Get("obj_opa_2").As<Number>().Int32Value();
-        para.obj_r_2 = objAttrT.Get("obj_r_2").As<Number>().Int32Value();
-        para.obj_g_2 = objAttrT.Get("obj_g_2").As<Number>().Int32Value();
-        para.obj_b_2 = objAttrT.Get("obj_b_2").As<Number>().Int32Value();
-        // 次透明度/颜色
-        para.obj_opa_3 = objAttrT.Get("obj_opa_3").As<Number>().Int32Value();
-        para.obj_r_3 = objAttrT.Get("obj_r_3").As<Number>().Int32Value();
-        para.obj_g_3 = objAttrT.Get("obj_g_3").As<Number>().Int32Value();
-        para.obj_b_3 = objAttrT.Get("obj_b_3").As<Number>().Int32Value();
-        // 字体名字
-        string obj_font_name = objAttrT.Get("obj_font_name").As<String>();
-        strcpy_s(para.obj_font_name, obj_font_name.c_str());
-        // 字体大小
-        para.obj_font_size = objAttrT.Get("obj_font_size").As<Number>().Int32Value();
-        // 字体颜色
-        para.obj_font_r = objAttrT.Get("obj_font_r").As<Number>().Int32Value();
-        para.obj_font_g = objAttrT.Get("obj_font_g").As<Number>().Int32Value();
-        para.obj_font_b = objAttrT.Get("obj_font_b").As<Number>().Int32Value();
-        // 数值标签
-        para.obj_val_flag = objAttrT.Get("obj_val_flag").As<Number>().Int32Value();
-        // 上涨颜色
-        para.obj_rise_r = objAttrT.Get("obj_rise_r").As<Number>().Int32Value();
-        para.obj_rise_g = objAttrT.Get("obj_rise_g").As<Number>().Int32Value();
-        para.obj_rise_b = objAttrT.Get("obj_rise_b").As<Number>().Int32Value();
-        // 下跌颜色
-        para.obj_fall_r = objAttrT.Get("obj_fall_r").As<Number>().Int32Value();
-        para.obj_fall_g = objAttrT.Get("obj_fall_g").As<Number>().Int32Value();
-        para.obj_fall_b = objAttrT.Get("obj_fall_b").As<Number>().Int32Value();
-        // 范围最小值
-        para.obj_range_min = objAttrT.Get("obj_range_min").As<Number>().Int32Value();
-        // 范围最大值
-        para.obj_range_max = objAttrT.Get("obj_range_max").As<Number>().Int32Value();
-        // 角度
-        para.obj_angle_range = objAttrT.Get("obj_angle_range").As<Number>().Int32Value();
-        // 方向
-        para.obj_rotation = objAttrT.Get("obj_rotation").As<Number>().Int32Value();
-        // 宽度
-        para.obj_width = objAttrT.Get("obj_width").As<Number>().Int32Value();
-        // 进度间隔
-        para.obj_progress_interval = objAttrT.Get("obj_progress_interval").As<Number>().Int32Value();
-
-        // 进度刷图数组obj_progress_name[MAX_OBJ_PROGRESS_LEN][MAX_OBJ_PROGRESS_NAME_LEN]
-        // -------------------------------------------------------------------------
-        Array progressNameArray = objAttrT.Get("obj_progress_name").As<Array>();
-
-        for (int i = 0; i < MAX_OBJ_PROGRESS_LEN && i < progressNameArray.Length(); i++)
-        {
-            String progressName = progressNameArray.Get(i).As<String>();
-            string progressNameStr = progressName.Utf8Value();
-
-            strncpy(para.obj_progress_name[i], progressNameStr.c_str(), MAX_OBJ_PROGRESS_NAME_LEN - 1);
-            para.obj_progress_name[i][MAX_OBJ_PROGRESS_NAME_LEN - 1] = '\0';
-
-            printf("%s \t", para.obj_progress_name[i]);
-        }
-        // ===============================================
-
-        printf("\n===============================================\n");
-
-        // 进度刷图规则obj_rule_name[MAX_OBJ_RULES_LEN][MAX_OBJ_RULES_NAME_LEN]
-        // -------------------------------------------------------------------------
-        Array ruleNameArray = objAttrT.Get("obj_rule_name").As<Array>();
-
-        for (int i = 0; i < MAX_OBJ_RULES_LEN && i < ruleNameArray.Length(); i++)
-        {
-            String ruleName = ruleNameArray.Get(i).As<String>();
-            string ruleNameStr = ruleName.Utf8Value();
-
-            strncpy(para.obj_rule_name[i], ruleNameStr.c_str(), MAX_OBJ_RULES_NAME_LEN - 1);
-            para.obj_rule_name[i][MAX_OBJ_RULES_NAME_LEN - 1] = '\0';
-
-            printf("%s \t", para.obj_rule_name[i]);
-        }
-        // ===============================================
-
-        // 折线图横向点数
-        para.obj_point_x_num = objAttrT.Get("obj_point_x_num").As<Number>().Int32Value();
-        // 折线图纵向点数
-        para.obj_point_y_num = objAttrT.Get("obj_point_y_num").As<Number>().Int32Value();
-        // 定时时间,0则不定时
-        para.obj_time = objAttrT.Get("obj_time").As<Number>().Int32Value();
-        // 对象内置的一些数据更新接口 obj_var[MAX_OBJ_VAR_LEN];
-        Array value_obj_arr = objAttrT.Get("obj_var").As<Array>();
-        for (int i = 0; i < MAX_OBJ_VAR_LEN && i < value_obj_arr.Length(); i++)
-        {
-            Value val = value_obj_arr[i];
-            para.obj_var[i] = val.As<Number>().Int32Value();
-        }
-        // 对象事件
-        para.obj_event = objAttrT.Get("obj_event").As<Number>().Int32Value();
-        // 事件对应的操作
-        para.obj_action = objAttrT.Get("obj_action").As<Number>().Int32Value();
-        // obj_data[MAX_OBJ_DATA_LEN]; 对象的buff区,可通过此更新txt内容
-        string obj_data = objAttrT.Get("obj_data").As<String>();
-        strcpy_s(para.obj_data, obj_data.c_str());
-
-        printf("$$$$==para.obj_data=%s ==$$$$$\n", para.obj_data);
-
-        // obj_reserve[MAX_RESERVE_LEN]; 保留字
-        string obj_reserve = objAttrT.Get("obj_reserve").As<String>();
-        strcpy_s(para.obj_reserve, obj_reserve.c_str());
-
-        // obj_url[MAX_OBJ_URL_LEN] 获取数据API地址
-        string obj_url = objAttrT.Get("obj_url").As<String>();
-        strcpy_s(para.obj_url, obj_url.c_str());
-
-        // obj_field[MAX_OBJ_FIELD_LEN] 数据字段
-        string obj_field = objAttrT.Get("obj_field").As<String>();
-        strcpy_s(para.obj_field, obj_field.c_str());
-
-        // obj_align_reserve[8] 保留字段
-        string obj_align_reserve = objAttrT.Get("obj_align_reserve").As<String>();
-        strcpy_s(para.obj_align_reserve, obj_align_reserve.c_str());
-
-        // 是否是股票类型元素 obj_is_stock
-        para.obj_is_stock = objAttrT.Get("obj_is_stock").As<Number>().Int32Value();
-
-        vec_obj_attr_t.push_back(para);
-    }
-
-    const auto res = generate_ui_handle(vec_obj_attr_t, pkgPath.c_str(), wifiName.c_str(), wifiPwd.c_str());
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = generate_ui_handle(vec_obj_attr_t, pkgPath.c_str(), wifiName.c_str(), wifiPwd.c_str());
+	return Number::New(env, res);
 }
 
 Value hmiPageUpdateElemVarHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
 
-    unsigned int id = 0;
-    obj_attr_t para;
-    memset(&para, 0, sizeof(obj_attr_t));
-    para.obj_id = 4;
-    strcpy_s(para.obj_name, "label15");
-    // para.obj_name = "label15";
-    para.obj_type = 6;
+	unsigned int id = 0;
+	obj_attr_t para;
+	std::memset(&para, 0, sizeof(obj_attr_t));
+	para.obj_id = 4;
+	copy_cstr(para.obj_name, "label15");
+	para.obj_type = 6;
+	para.obj_x = 0;
+	para.obj_y = 270;
+	para.obj_w = 192;
+	para.obj_h = 20;
+	para.obj_opa = 255;
+	para.obj_r = 255;
+	para.obj_opa_2 = 255;
+	para.obj_b_2 = 255;
+	para.obj_font_g = 255;
+	para.obj_range_max = 100;
+	para.obj_angle_range = 360;
+	para.obj_rotation = 90;
+	para.obj_width = 20;
+	para.obj_time = 1000;
+	para.obj_var[0] = 10;
+	copy_cstr(para.obj_data, "disk");
+	copy_cstr(para.obj_reserve, "");
 
-    para.obj_x = 0;
-    para.obj_y = 270;
-    para.obj_w = 192;
-    para.obj_h = 20;
-
-    para.obj_opa = 255;
-    para.obj_r = 255;
-    para.obj_g = 0;
-    para.obj_b = 0;
-
-    para.obj_opa_2 = 255;
-    para.obj_r_2 = 0;
-    para.obj_g_2 = 0;
-    para.obj_b_2 = 255;
-
-    para.obj_font_size = 0;
-    para.obj_font_r = 0;
-    para.obj_font_g = 255;
-    para.obj_font_b = 0;
-
-    para.obj_range_min = 0;
-    para.obj_range_max = 100;
-    para.obj_angle_range = 360;
-    para.obj_rotation = 90;
-    para.obj_width = 20;
-
-    para.obj_point_x_num = 0;
-    para.obj_point_y_num = 0;
-
-    para.obj_time = 1000;
-
-    para.obj_var[0] = 10;
-
-    para.obj_event = 0;
-    para.obj_action = 0;
-    strcpy_s(para.obj_data, "磁盘");
-    // para.obj_data = "磁盘";
-    // para.obj_reserve = "";
-    strcpy_s(para.obj_reserve, "");
-
-    const auto res = hmi_page_update_elem_var_handle(id, para);
-
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = hmi_page_update_elem_var_handle(id, para);
+	return Number::New(env, res);
 }
 
 Value hmiUnpacketFileHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString())
+	{
+		TypeError::New(env, "Expected (filepath: string, outPath: string)").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    string filepath = info[0].As<String>();
-    string out_path = info[1].As<String>();
+	std::string filepath = info[0].As<String>().Utf8Value();
+	std::string out_path = info[1].As<String>().Utf8Value();
 
-    const auto res = hmi_unpacket_file_handle(filepath.c_str(), out_path.c_str());
-
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = hmi_unpacket_file_handle(filepath.c_str(), out_path.c_str());
+	return Number::New(env, res);
 }
 
 Value hmiUpdateObjVarHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
-
-    const auto res = hmi_update_obj_var_handle();
-
-    Number result = Number::New(env, res);
-
-    return result;
+	Env env = info.Env();
+	const int res = hmi_update_obj_var_handle();
+	return Number::New(env, res);
 }
 
 Value hmiUpdateScreenDataJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsString())
+	{
+		TypeError::New(env, "Expected (elemId: number, data: string)").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    unsigned elem_id = info[0].As<Number>().Int32Value();
-    string data = info[1].As<String>();
-    unsigned data_len = info[2].As<Number>().Int32Value();
+	unsigned int elem_id = static_cast<unsigned int>(info[0].As<Number>().Int32Value());
+	std::string data = info[1].As<String>().Utf8Value();
 
-    const auto res = hmi_update_screen_data(elem_id, data.c_str());
-
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = hmi_update_screen_data(elem_id, data.c_str());
+	return Number::New(env, res);
 }
 
 Value hmiBatchUpdateScreenDataJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 1)
+	{
+		TypeError::New(env, "Array expected").ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    if (info.Length() < 1 || !info[0].IsArray())
-    {
-        TypeError::New(env, "Array expected").ThrowAsJavaScriptException();
-        return env.Null();
-    }
+	std::vector<obj_attr_t> vec_obj_attr_t;
+	std::string err_msg;
+	if (!parse_obj_attr_array(env, info[0], vec_obj_attr_t, err_msg))
+	{
+		TypeError::New(env, err_msg).ThrowAsJavaScriptException();
+		return env.Null();
+	}
 
-    Array objAttrTs = info[0].As<Array>();
-    vector<obj_attr_t> vec_obj_attr_t;
-
-    for (uint32_t i = 0; i < objAttrTs.Length(); i++)
-    {
-        Value value = objAttrTs.Get(i);
-        Object objAttrT = value.As<Object>();
-
-        if (!objAttrT.IsObject())
-        {
-            TypeError::New(env, "Object expected").ThrowAsJavaScriptException();
-            return env.Null();
-        }
-
-        obj_attr_t para;
-        memset(&para, 0, sizeof(obj_attr_t));
-
-        // 对象id,要唯一
-        para.obj_id = objAttrT.Get("obj_id").As<Number>().Int32Value();
-        // UI类型
-        para.obj_type = objAttrT.Get("obj_type").As<Number>().Int32Value();
-        // 对象名字,唯一
-        std::string obj_name = objAttrT.Get("obj_name").As<String>();
-        strcpy_s(para.obj_name, obj_name.c_str());
-
-        // 横向起点坐标
-        para.obj_x = objAttrT.Get("obj_x").As<Number>().Int32Value();
-        // 纵向起点坐标
-        para.obj_y = objAttrT.Get("obj_y").As<Number>().Int32Value();
-        // 宽度
-        para.obj_w = objAttrT.Get("obj_w").As<Number>().Int32Value();
-        // 高度
-        para.obj_h = objAttrT.Get("obj_h").As<Number>().Int32Value();
-        // 主透明度
-        // std::string obj_opa = objAttrT.Get("obj_opa").As<String>();
-        para.obj_opa = objAttrT.Get("obj_opa").As<Number>().Int32Value();
-        // 颜色
-        para.obj_r = objAttrT.Get("obj_r").As<Number>().Int32Value();
-        para.obj_g = objAttrT.Get("obj_g").As<Number>().Int32Value();
-        para.obj_b = objAttrT.Get("obj_b").As<Number>().Int32Value();
-        // 次透明度
-        para.obj_opa_2 = objAttrT.Get("obj_opa_2").As<Number>().Int32Value();
-        para.obj_g_2 = objAttrT.Get("obj_g_2").As<Number>().Int32Value();
-        para.obj_b_2 = objAttrT.Get("obj_b_2").As<Number>().Int32Value();
-        // 字体大小
-        para.obj_font_size = objAttrT.Get("obj_font_size").As<Number>().Int32Value();
-        // 字体名字
-        string obj_font_name = objAttrT.Get("obj_font_name").As<String>();
-        strcpy_s(para.obj_font_name, obj_font_name.c_str());
-        // 字体颜色
-        para.obj_font_r = objAttrT.Get("obj_font_r").As<Number>().Int32Value();
-        para.obj_font_g = objAttrT.Get("obj_font_g").As<Number>().Int32Value();
-        para.obj_font_b = objAttrT.Get("obj_font_b").As<Number>().Int32Value();
-        // 范围最小值
-        para.obj_range_min = objAttrT.Get("obj_range_min").As<Number>().Int32Value();
-        // 范围最大值
-        para.obj_range_max = objAttrT.Get("obj_range_max").As<Number>().Int32Value();
-        // 角度
-        para.obj_angle_range = objAttrT.Get("obj_angle_range").As<Number>().Int32Value();
-        // 方向
-        para.obj_rotation = objAttrT.Get("obj_rotation").As<Number>().Int32Value();
-        // 宽度
-        para.obj_width = objAttrT.Get("obj_width").As<Number>().Int32Value();
-        // 折线图横向点数
-        para.obj_point_x_num = objAttrT.Get("obj_point_x_num").As<Number>().Int32Value();
-        // 折线图纵向点数
-        para.obj_point_y_num = objAttrT.Get("obj_point_y_num").As<Number>().Int32Value();
-        // 定时时间,0则不定时
-        para.obj_time = objAttrT.Get("obj_time").As<Number>().Int32Value();
-        // 对象内置的一些数据更新接口 obj_var[MAX_OBJ_VAR_LEN];
-        // para.obj_var = objAttrT.Get("obj_var").As<Number>().Int32Value();
-
-        Array value_obj_arr = objAttrT.Get("obj_var").As<Array>();
-        // unsigned int obj_var[MAX_OBJ_VAR_LEN];
-        for (int i = 0; i < MAX_OBJ_VAR_LEN && i < value_obj_arr.Length(); i++)
-        {
-            Value val = value_obj_arr[i];
-            // obj_var[i] = val.As<Number>().Int32Value();
-            para.obj_var[i] = val.As<Number>().Int32Value();
-        }
-        // para.obj_var = obj_var;
-
-        // 对象事件
-        para.obj_event = objAttrT.Get("obj_event").As<Number>().Int32Value();
-        // 事件对应的操作
-        para.obj_action = objAttrT.Get("obj_action").As<Number>().Int32Value();
-        // obj_data[MAX_OBJ_DATA_LEN]; 对象的buff区,可通过此更新txt内容
-        string obj_data = objAttrT.Get("obj_data").As<String>();
-        strcpy_s(para.obj_data, obj_data.c_str());
-
-        // obj_reserve[MAX_RESERVE_LEN]; 保留字
-        string obj_reserve = objAttrT.Get("obj_reserve").As<String>();
-        strcpy_s(para.obj_reserve, obj_reserve.c_str());
-
-        // obj_url[MAX_OBJ_URL_LEN] 获取数据API地址
-        string obj_url = objAttrT.Get("obj_url").As<String>();
-        strcpy_s(para.obj_url, obj_url.c_str());
-
-        // obj_field[MAX_OBJ_FIELD_LEN] 数据字段
-        string obj_field = objAttrT.Get("obj_field").As<String>();
-        strcpy_s(para.obj_field, obj_field.c_str());
-
-        // obj_align_reserve[8] 保留字段
-        string obj_align_reserve = objAttrT.Get("obj_align_reserve").As<String>();
-        strcpy_s(para.obj_align_reserve, obj_align_reserve.c_str());
-
-        // unsigned int* obj_font;
-
-        vec_obj_attr_t.push_back(para);
-    }
-
-    const auto res = hmi_batch_update_screen_data(vec_obj_attr_t);
-
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = hmi_batch_update_screen_data(vec_obj_attr_t);
+	return Number::New(env, res);
 }
 
 Value hmiBatchUpdateScreenDataAsync(const CallbackInfo &info)
 {
-    Env env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 1)
+	{
+		return reject_with_type_error(env, "Array expected");
+	}
 
-    // 创建 Promise 的执行器函数
-    auto executor = [&](Promise::Deferred deferred)
-    {
-        if (info.Length() < 1 || !info[0].IsArray())
-        {
-            TypeError::New(env, "Array expected").ThrowAsJavaScriptException();
-            return env.Null();
-        }
+	std::vector<obj_attr_t> vec_obj_attr_t;
+	std::string err_msg;
+	if (!parse_obj_attr_array(env, info[0], vec_obj_attr_t, err_msg))
+	{
+		return reject_with_type_error(env, err_msg);
+	}
 
-        Array objAttrTs = info[0].As<Array>();
-        vector<obj_attr_t> vec_obj_attr_t;
-
-        for (uint32_t i = 0; i < objAttrTs.Length(); i++)
-        {
-            Value value = objAttrTs.Get(i);
-            Object objAttrT = value.As<Object>();
-
-            if (!objAttrT.IsObject())
-            {
-                TypeError::New(env, "Object expected").ThrowAsJavaScriptException();
-                return env.Null();
-            }
-
-            obj_attr_t para;
-            memset(&para, 0, sizeof(obj_attr_t));
-
-            // 对象id,要唯一
-            para.obj_id = objAttrT.Get("obj_id").As<Number>().Int32Value();
-            // UI类型
-            para.obj_type = objAttrT.Get("obj_type").As<Number>().Int32Value();
-            // 对象名字,唯一
-            std::string obj_name = objAttrT.Get("obj_name").As<String>();
-            strcpy_s(para.obj_name, obj_name.c_str());
-
-            // 横向起点坐标
-            para.obj_x = objAttrT.Get("obj_x").As<Number>().Int32Value();
-            // 纵向起点坐标
-            para.obj_y = objAttrT.Get("obj_y").As<Number>().Int32Value();
-            // 宽度
-            para.obj_w = objAttrT.Get("obj_w").As<Number>().Int32Value();
-            // 高度
-            para.obj_h = objAttrT.Get("obj_h").As<Number>().Int32Value();
-            // 主透明度
-            // std::string obj_opa = objAttrT.Get("obj_opa").As<String>();
-            para.obj_opa = objAttrT.Get("obj_opa").As<Number>().Int32Value();
-            // 颜色
-            para.obj_r = objAttrT.Get("obj_r").As<Number>().Int32Value();
-            para.obj_g = objAttrT.Get("obj_g").As<Number>().Int32Value();
-            para.obj_b = objAttrT.Get("obj_b").As<Number>().Int32Value();
-            // 次透明度
-            para.obj_opa_2 = objAttrT.Get("obj_opa_2").As<Number>().Int32Value();
-            para.obj_g_2 = objAttrT.Get("obj_g_2").As<Number>().Int32Value();
-            para.obj_b_2 = objAttrT.Get("obj_b_2").As<Number>().Int32Value();
-            // 字体大小
-            para.obj_font_size = objAttrT.Get("obj_font_size").As<Number>().Int32Value();
-            // 字体名字
-            string obj_font_name = objAttrT.Get("obj_font_name").As<String>();
-            strcpy_s(para.obj_font_name, obj_font_name.c_str());
-            // 字体颜色
-            para.obj_font_r = objAttrT.Get("obj_font_r").As<Number>().Int32Value();
-            para.obj_font_g = objAttrT.Get("obj_font_g").As<Number>().Int32Value();
-            para.obj_font_b = objAttrT.Get("obj_font_b").As<Number>().Int32Value();
-            // 范围最小值
-            para.obj_range_min = objAttrT.Get("obj_range_min").As<Number>().Int32Value();
-            // 范围最大值
-            para.obj_range_max = objAttrT.Get("obj_range_max").As<Number>().Int32Value();
-            // 角度
-            para.obj_angle_range = objAttrT.Get("obj_angle_range").As<Number>().Int32Value();
-            // 方向
-            para.obj_rotation = objAttrT.Get("obj_rotation").As<Number>().Int32Value();
-            // 宽度
-            para.obj_width = objAttrT.Get("obj_width").As<Number>().Int32Value();
-            // 折线图横向点数
-            para.obj_point_x_num = objAttrT.Get("obj_point_x_num").As<Number>().Int32Value();
-            // 折线图纵向点数
-            para.obj_point_y_num = objAttrT.Get("obj_point_y_num").As<Number>().Int32Value();
-            // 定时时间,0则不定时
-            para.obj_time = objAttrT.Get("obj_time").As<Number>().Int32Value();
-            // 对象内置的一些数据更新接口 obj_var[MAX_OBJ_VAR_LEN];
-            // para.obj_var = objAttrT.Get("obj_var").As<Number>().Int32Value();
-
-            Array value_obj_arr = objAttrT.Get("obj_var").As<Array>();
-            // unsigned int obj_var[MAX_OBJ_VAR_LEN];
-            for (int i = 0; i < MAX_OBJ_VAR_LEN && i < value_obj_arr.Length(); i++)
-            {
-                Value val = value_obj_arr[i];
-                // obj_var[i] = val.As<Number>().Int32Value();
-                para.obj_var[i] = val.As<Number>().Int32Value();
-            }
-            // para.obj_var = obj_var;
-
-            // 对象事件
-            para.obj_event = objAttrT.Get("obj_event").As<Number>().Int32Value();
-            // 事件对应的操作
-            para.obj_action = objAttrT.Get("obj_action").As<Number>().Int32Value();
-            // obj_data[MAX_OBJ_DATA_LEN]; 对象的buff区,可通过此更新txt内容
-            string obj_data = objAttrT.Get("obj_data").As<String>();
-            strcpy_s(para.obj_data, obj_data.c_str());
-
-            // obj_reserve[MAX_RESERVE_LEN]; 保留字
-            string obj_reserve = objAttrT.Get("obj_reserve").As<String>();
-            strcpy_s(para.obj_reserve, obj_reserve.c_str());
-
-            // obj_url[MAX_OBJ_URL_LEN] 获取数据API地址
-            string obj_url = objAttrT.Get("obj_url").As<String>();
-            strcpy_s(para.obj_url, obj_url.c_str());
-
-            // obj_field[MAX_OBJ_FIELD_LEN] 数据字段
-            string obj_field = objAttrT.Get("obj_field").As<String>();
-            strcpy_s(para.obj_field, obj_field.c_str());
-
-            // obj_align_reserve[8] 保留字段
-            string obj_align_reserve = objAttrT.Get("obj_align_reserve").As<String>();
-            strcpy_s(para.obj_align_reserve, obj_align_reserve.c_str());
-
-            // unsigned int* obj_font;
-
-            vec_obj_attr_t.push_back(para);
-        }
-
-        int success = hmi_batch_update_screen_data(vec_obj_attr_t);
-
-        if (success == 0)
-        {
-            deferred.Resolve(Number::New(env, success));
-        }
-        else
-        {
-            Error::New(env, "Data update error!").ThrowAsJavaScriptException();
-            deferred.Reject(env.Null()); // 使用 Null 作为拒绝的原因
-        }
-    };
-
-    // 创建 Promise 对象并返回
-    Promise::Deferred deferred = Promise::Deferred::New(env);
-    Promise promise = deferred.Promise();
-
-    // 调用执行器函数，开始异步操作
-    executor(deferred);
-
-    // 返回 Promise 对象给 JavaScript
-    return promise;
+	auto *worker = new BatchUpdateWorker(env, std::move(vec_obj_attr_t));
+	Promise promise = worker->GetPromise();
+	worker->Queue();
+	return promise;
 }
 
 Value hmiCreateObjTestJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
-
-    const auto res = hmi_create_obj_test_handle();
-
-    Number result = Number::New(env, res);
-
-    return result;
-}
-
-Value hmiUnpacketHandleJs(const CallbackInfo &info)
-{
-    auto env = info.Env();
-
-    const auto res = hmi_update_obj_var_handle();
-
-    Number result = Number::New(env, res);
-
-    return result;
+	Env env = info.Env();
+	const int res = hmi_create_obj_test_handle();
+	return Number::New(env, res);
 }
 
 Value testHandleJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
-
-    const auto res = test_handle();
-
-    Number result = Number::New(env, res);
-
-    return result;
+	Env env = info.Env();
+	const int res = test_handle();
+	return Number::New(env, res);
 }
 
-Promise TestAsync(const CallbackInfo &info)
+Value TestAsync(const CallbackInfo &info)
 {
-    Env env = info.Env();
-
-    // 创建 Promise 的执行器函数
-    auto executor = [&](Promise::Deferred deferred)
-    {
-        // 异步操作完成后，根据结果决定是解决还是拒绝 Promise
-        bool success = async_test_handle();
-        if (success == 0)
-        {
-            printf("\nSuccess\n");
-            deferred.Resolve(String::New(env, "Async operation completed"));
-        }
-        else
-        {
-            Error::New(env, "Async operation failed").ThrowAsJavaScriptException();
-            deferred.Reject(env.Null()); // 使用 Null 作为拒绝的原因
-        }
-    };
-
-    // 创建 Promise 对象并返回
-    Promise::Deferred deferred = Promise::Deferred::New(env);
-    Promise promise = deferred.Promise();
-
-    // 调用执行器函数，开始异步操作
-    executor(deferred);
-
-    // 返回 Promise 对象给 JavaScript
-    return promise;
+	Env env = info.Env();
+	auto *worker = new TestAsyncWorker(env);
+	Promise promise = worker->GetPromise();
+	worker->Queue();
+	return promise;
 }
 
-Promise HidWriteFileHandleAsync(const CallbackInfo &info)
+Value HidWriteFileHandleAsync(const CallbackInfo &info)
 {
-    Env env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 3 || !info[0].IsString() || !info[1].IsString() || !info[2].IsNumber())
+	{
+		return reject_with_type_error(env, "Expected (fullPath: string, fileName: string, fileType: number)");
+	}
 
-    // 创建 Promise 的执行器函数
-    auto executor = [&](Promise::Deferred deferred)
-    {
-        string arg0 = info[0].As<String>();
-        string arg1 = info[1].As<String>();
-        int arg2 = info[2].As<Number>().Int32Value();
-        // 异步操作完成后，根据结果决定是解决还是拒绝 Promise
-        int success = hid_write_file_handle(arg0.c_str(), arg1.c_str(), arg2);
-        if (success == 0)
-        {
-            deferred.Resolve(Number::New(env, success));
-        }
-        else
-        {
-            Error::New(env, "Write file error!").ThrowAsJavaScriptException();
-            deferred.Reject(env.Null()); // 使用 Null 作为拒绝的原因
-        }
-    };
+	std::string arg0 = info[0].As<String>().Utf8Value();
+	std::string arg1 = info[1].As<String>().Utf8Value();
+	unsigned int arg2 = static_cast<unsigned int>(info[2].As<Number>().Int32Value());
 
-    // 创建 Promise 对象并返回
-    Promise::Deferred deferred = Promise::Deferred::New(env);
-    Promise promise = deferred.Promise();
-
-    // 调用执行器函数，开始异步操作
-    executor(deferred);
-
-    // 返回 Promise 对象给 JavaScript
-    return promise;
+	auto *worker = new WriteFileWorker(env, std::move(arg0), std::move(arg1), arg2);
+	Promise promise = worker->GetPromise();
+	worker->Queue();
+	return promise;
 }
 
-Promise hmiSendWifiInfoHandleAsync(const CallbackInfo &info)
+Value hmiSendWifiInfoHandleAsync(const CallbackInfo &info)
 {
-    Env env = info.Env();
+	Env env = info.Env();
+	if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString())
+	{
+		return reject_with_type_error(env, "Expected (wifiName: string, wifiPassword: string)");
+	}
 
-    // 创建 Promise 的执行器函数
-    auto executor = [&](Promise::Deferred deferred)
-    {
-        string wifiName = info[0].As<String>();
-        string wifiPassword = info[1].As<String>();
-        // 异步操作完成后，根据结果决定是解决还是拒绝 Promise
-        int success = hmi_send_wifi_info_handle(wifiName.c_str(), wifiPassword.c_str());
-        if (success == 0)
-        {
-            deferred.Resolve(Number::New(env, success));
-        }
-        else
-        {
-            Error::New(env, "Write file error!").ThrowAsJavaScriptException();
-            deferred.Reject(env.Null()); // 使用 Null 作为拒绝的原因
-        }
-    };
+	std::string wifiName = info[0].As<String>().Utf8Value();
+	std::string wifiPassword = info[1].As<String>().Utf8Value();
 
-    // 创建 Promise 对象并返回
-    Promise::Deferred deferred = Promise::Deferred::New(env);
-    Promise promise = deferred.Promise();
-
-    // 调用执行器函数，开始异步操作
-    executor(deferred);
-
-    // 返回 Promise 对象给 JavaScript
-    return promise;
+	auto *worker = new SendWifiWorker(env, std::move(wifiName), std::move(wifiPassword));
+	Promise promise = worker->GetPromise();
+	worker->Queue();
+	return promise;
 }
 
 Value hidHandleInitJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
+	Env env = info.Env();
+	if (info.Length() >= 2 && !info[0].IsUndefined() && !info[1].IsUndefined())
+	{
+		if (!info[0].IsNumber() || !info[1].IsNumber())
+		{
+			TypeError::New(env, "Expected optional (vid: number, pid: number)").ThrowAsJavaScriptException();
+			return env.Null();
+		}
+		int32_t vid = info[0].As<Number>().Int32Value();
+		int32_t pid = info[1].As<Number>().Int32Value();
+		if (vid < 0 || vid > 0xFFFF || pid < 0 || pid > 0xFFFF)
+		{
+			RangeError::New(env, "vid and pid must be in range 0x0000..0xFFFF").ThrowAsJavaScriptException();
+			return env.Null();
+		}
+		const int res = hid_state_handle(static_cast<unsigned short>(vid), static_cast<unsigned short>(pid));
+		return Number::New(env, res);
+	}
 
-    const auto res = hid_state_handle();
-
-    Number result = Number::New(env, res);
-
-    return result;
+	const int res = hid_state_handle();
+	return Number::New(env, res);
 }
 
 Object CreateDeviceInfoObject(const Env &env, const device_info_t *info)
 {
-    Object obj = Object::New(env);
+	Object obj = Object::New(env);
+	constexpr size_t kMaxWchars = sizeof(info->manufact) / sizeof(info->manufact[0]);
 
-    obj.Set("manufact", String::New(env, reinterpret_cast<const char16_t *>(info->manufact)));
-    obj.Set("product", String::New(env, reinterpret_cast<const char16_t *>(info->product)));
-    obj.Set("serial_num", String::New(env, reinterpret_cast<const char16_t *>(info->serial_num)));
-    obj.Set("indexed", String::New(env, reinterpret_cast<const char16_t *>(info->indexed)));
+	obj.Set("manufact", String::New(env, wchar_to_utf8(info->manufact, kMaxWchars)));
+	obj.Set("product", String::New(env, wchar_to_utf8(info->product, kMaxWchars)));
+	obj.Set("serial_num", String::New(env, wchar_to_utf8(info->serial_num, kMaxWchars)));
+	obj.Set("indexed", String::New(env, wchar_to_utf8(info->indexed, kMaxWchars)));
 
-    return obj;
+	return obj;
 }
 
 Value getDeviceInfoJs(const CallbackInfo &info)
 {
-    Env env = info.Env();
-
-    // 创建要返回的结构体对象
-    device_info_t device_info = get_hid_device_info();
-
-    Object result = CreateDeviceInfoObject(env, &device_info);
-
-    return result;
+	Env env = info.Env();
+	device_info_t device_info = get_hid_device_info();
+	return CreateDeviceInfoObject(env, &device_info);
 }
 
 Value fotmatHandleInitJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
-
-    const auto res = format_device_handle();
-
-    Number result = Number::New(env, res);
-
-    return result;
+	Env env = info.Env();
+	const int res = format_device_handle();
+	return Number::New(env, res);
 }
 
 Value testFreshPicJs(const CallbackInfo &info)
 {
-    auto env = info.Env();
-
-    const auto res = hmi_progress_png_create_test();
-
-    Number result = Number::New(env, res);
-
-    return result;
+	Env env = info.Env();
+	const int res = hmi_progress_png_create_test();
+	return Number::New(env, res);
 }
-
-// std::atomic<bool> running{true};
-// Napi::ThreadSafeFunction tsfn;
-
-// void DeviceStatusListenerThread()
-// {
-
-//     while (running)
-//     {
-//         // 设备连接状态变化
-//         bool connected = hid_state_handle() == 0;
-//         bool *connectedPtr = new bool(connected);
-//         tsfn.NonBlockingCall(connectedPtr, [](Napi::Env env, Napi::Function jsCallback, bool *connected)
-//                              {
-//         jsCallback.Call({ Napi::Boolean::New(env, *connected) });
-//         delete connected; });
-
-//         std::this_thread::sleep_for(std::chrono::seconds(1));
-//     }
-// }
-
-// void StartDeviceStatusListener(const Napi::CallbackInfo &info)
-// {
-//     Napi::Env env = info.Env();
-//     Napi::Function callback = info[0].As<Napi::Function>();
-
-//     tsfn = Napi::ThreadSafeFunction::New(
-//         env,
-//         callback,
-//         "DeviceStatusListener",
-//         0,
-//         1);
-
-//     std::thread listenerThread(DeviceStatusListenerThread);
-//     listenerThread.detach();
-// }
 
 Object Init(Env env, Object exports)
 {
-    exports.Set("hid_write_file_handle", Function::New(env, HidWriteFileHandleJs));
-    exports.Set("hid_write_buff_handle", Function::New(env, HidWriteBuffHandleJs));
-    exports.Set("hid_io_control_handle", Function::New(env, hidIOControlHandleJs));
-    exports.Set("hmi_send_wifi_info_handle", Function::New(env, hmiSendWifiInfoHandleJs));
-    exports.Set("hmi_send_wifi_info_async_handle", Function::New(env, hmiSendWifiInfoHandleAsync));
-    exports.Set("generate_ui_handle", Function::New(env, generateUIHandleJs));
-    exports.Set("hmi_page_update_elem_var_handle", Function::New(env, hmiPageUpdateElemVarHandleJs));
-    exports.Set("hmi_unpacket_file_handle", Function::New(env, hmiUnpacketFileHandleJs));
-    exports.Set("hmi_update_obj_var_handle", Function::New(env, hmiUpdateObjVarHandleJs));
-    exports.Set("hmi_update_screen_data", Function::New(env, hmiUpdateScreenDataJs));
-    exports.Set("hmi_batch_update_screen_data", Function::New(env, hmiBatchUpdateScreenDataJs));
-    exports.Set("hmi_create_obj_test_handle", Function::New(env, hmiCreateObjTestJs));
-    exports.Set("test_handle", Function::New(env, testHandleJs));
-    exports.Set("testAsync", Function::New(env, TestAsync));
-    exports.Set("hid_write_file_async_handle", Function::New(env, HidWriteFileHandleAsync));
-    exports.Set("hid_init_handle", Function::New(env, hidHandleInitJs));
-    exports.Set("get_device_info", Function::New(env, getDeviceInfoJs));
-    exports.Set("format_device_handle", Function::New(env, fotmatHandleInitJs));
-    exports.Set("test_fresh_handle", Function::New(env, testFreshPicJs));
-    exports.Set("update_screen_data_async", Function::New(env, hmiBatchUpdateScreenDataAsync));
-    // exports.Set("startDeviceStatusListener", Function::New(env, StartDeviceStatusListener));
+	auto *addon_data = new hidhandle_generic::AddonData();
+	env.SetInstanceData(addon_data);
+	napi_add_env_cleanup_hook(env, EnvCleanupHook, nullptr);
 
-    return exports;
+	// Universal cross-board multi-device HID API
+	exports.Set("enumerateDevices", Function::New(env, hidhandle_generic::EnumerateDevicesJs));
+	hidhandle_generic::NativeHidDevice::Init(env, exports, addon_data);
+
+	// Legacy Sabbat HMI exports (preserved for 100% backwards compatibility)
+	exports.Set("hid_write_file_handle", Function::New(env, HidWriteFileHandleJs));
+	exports.Set("hid_write_buff_handle", Function::New(env, HidWriteBuffHandleJs));
+	exports.Set("hid_io_control_handle", Function::New(env, hidIOControlHandleJs));
+	exports.Set("hmi_send_wifi_info_handle", Function::New(env, hmiSendWifiInfoHandleJs));
+	exports.Set("hmi_send_wifi_info_async_handle", Function::New(env, hmiSendWifiInfoHandleAsync));
+	exports.Set("generate_ui_handle", Function::New(env, generateUIHandleJs));
+	exports.Set("hmi_page_update_elem_var_handle", Function::New(env, hmiPageUpdateElemVarHandleJs));
+	exports.Set("hmi_unpacket_file_handle", Function::New(env, hmiUnpacketFileHandleJs));
+	exports.Set("hmi_update_obj_var_handle", Function::New(env, hmiUpdateObjVarHandleJs));
+	exports.Set("hmi_update_screen_data", Function::New(env, hmiUpdateScreenDataJs));
+	exports.Set("hmi_batch_update_screen_data", Function::New(env, hmiBatchUpdateScreenDataJs));
+	exports.Set("hmi_create_obj_test_handle", Function::New(env, hmiCreateObjTestJs));
+	exports.Set("test_handle", Function::New(env, testHandleJs));
+	exports.Set("testAsync", Function::New(env, TestAsync));
+	exports.Set("hid_write_file_async_handle", Function::New(env, HidWriteFileHandleAsync));
+	exports.Set("hid_init_handle", Function::New(env, hidHandleInitJs));
+	exports.Set("initHidHandle", Function::New(env, hidHandleInitJs));
+	exports.Set("get_device_info", Function::New(env, getDeviceInfoJs));
+	exports.Set("format_device_handle", Function::New(env, fotmatHandleInitJs));
+	exports.Set("test_fresh_handle", Function::New(env, testFreshPicJs));
+	exports.Set("update_screen_data_async", Function::New(env, hmiBatchUpdateScreenDataAsync));
+
+	return exports;
 }
 
 NODE_API_MODULE(NODE_GYP_MODULE_NAME, Init)

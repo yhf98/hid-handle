@@ -1,12 +1,22 @@
-.DS_Store
-dist/electron/*
-dist/web/*
-build/*
-!build/icons
+# Dependencies & build outputs
 node_modules/
-npm-debug.log
-npm-debug.log.*
+build/
+prebuilds/
+
+# Editors & OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
 thumbs.db
-!.gitkeep
-!build/back
-server-stable/*
+
+# Logs & packages
+*.log
+npm-debug.log*
+*.tgz
+
+# Local outputs, firmware & UI binary artifacts
+output/
+*.abs
+*.hbin
+ddd*.json

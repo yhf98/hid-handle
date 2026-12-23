@@ -1,22 +1,82 @@
-#include <windows.h>
-#include <winioctl.h>
-#include <setupapi.h>
-#include <initguid.h>
+#include <chrono>
+#include <cstdint>
 #include <stdio.h>
-#include <hidsdi.h>
-#include <tchar.h>
-#include <stdlib.h> 
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
+
 #include <hidapi.h>
 
 #include "hmi_hid.h"
 #include "hmi_core.h"
 
+namespace
+{
+	constexpr int HID_MAX_ACK_RETRIES = 20;
+	constexpr int HID_ACK_TIMEOUT_MS = 100;
 
-unsigned char  writebuff[8192]  = { 0x02,0x12,0x23,0x34,0x56};
-unsigned char  readbuff[2048]   = { 0x00,0x00,0,0,0 };
+	uint64_t get_tick_ms()
+	{
+		using namespace std::chrono;
+		return static_cast<uint64_t>(
+			duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+	}
 
-//**************************************************************************************************************
+	int send_packet_with_ack(hid_device *hid_handle, const tran_packet_t *m_packet, ack_packet_t *a_packet)
+	{
+		if (!hid_handle || !m_packet || !a_packet)
+		{
+			return SYS_PARA_ERROR;
+		}
+
+		for (int attempt = 0; attempt < HID_MAX_ACK_RETRIES; ++attempt)
+		{
+			memset(a_packet, 0, sizeof(ack_packet_t));
+			a_packet->err_code = TRAN_ERR_NUKNOWN;
+
+			int wret = hid_write(hid_handle, reinterpret_cast<const unsigned char *>(m_packet), HID_WRITE_BUFF_LEN);
+			if (wret == -1)
+			{
+				printf("device write error.\n");
+				return SYS_DEVICE_ERROR;
+			}
+
+			int rret = hid_read_timeout(
+				hid_handle,
+				reinterpret_cast<unsigned char *>(a_packet),
+				HID_READ_BUFF_LEN,
+				HID_ACK_TIMEOUT_MS);
+
+			if (rret < 0)
+			{
+				printf("device read error.\n");
+				return SYS_DEVICE_ERROR;
+			}
+
+			if (rret == 0)
+			{
+				// Timeout waiting for ACK; retry up to HID_MAX_ACK_RETRIES
+				continue;
+			}
+
+			switch (a_packet->err_code)
+			{
+			case TRAN_NO_ERR:
+				return SYS_SUCCEED;
+			case TRAN_ERR_TIMEOUT:
+				return SYS_FAILED;
+			case TRAN_ERR_CRC:
+			case TRAN_ERR_HEAD:
+			case TRAN_ERR_NUKNOWN:
+			default:
+				break;
+			}
+		}
+
+		printf("hid ack timeout after %d retries (tran_index=%u).\n", HID_MAX_ACK_RETRIES, m_packet->tran_index);
+		return SYS_FAILED;
+	}
+} // namespace
 
 static const unsigned char crc8Table[256] =
 {
@@ -38,14 +98,11 @@ static const unsigned char crc8Table[256] =
 	0xDE, 0xD9, 0xD0, 0xD7, 0xC2, 0xC5, 0xCC, 0xCB, 0xE6, 0xE1, 0xE8, 0xEF, 0xFA, 0xFD, 0xF4, 0xF3
 };
 
-
-
-
-unsigned char crc8_calc(unsigned char * pdata, unsigned int len)
+unsigned char crc8_calc(const unsigned char *pdata, unsigned int len)
 {
-	unsigned char   crc8 = 0xff;
+	unsigned char crc8 = 0xff;
 
-	while(len --)
+	while (len--)
 	{
 		crc8 = crc8 ^ (*pdata);
 		crc8 = crc8Table[crc8];
@@ -55,683 +112,352 @@ unsigned char crc8_calc(unsigned char * pdata, unsigned int len)
 	return crc8;
 }
 
-int hid_io_control(hid_device* hid_handle ,unsigned int cmd,const char *file_name,  char *control_buff,unsigned int control_buff_len)
+int hid_io_control(hid_device *hid_handle, unsigned int cmd, const char *file_name, char *control_buff, unsigned int control_buff_len)
 {
-	int ret = -1;
-	
-	unsigned int file_len = 0;
-
-	tran_packet_t m_packet;
-	ack_packet_t  a_packet;
-
-	unsigned long long time_s;
-	unsigned long long time_e;
-
-	printf("rese_len=%d.\n",control_buff_len);
-
-	if(control_buff_len < 16){
-		printf("para error.\n");
-		return SYS_PARA_ERROR;
-	}
-	
-	if(control_buff_len > READ_DATA_LEN){
-		printf("para error.\n");
-		return SYS_PARA_ERROR;
-	}	
-
-	if(!hid_handle){
+	if (!hid_handle)
+	{
 		printf("hid device error.\n");
 		return SYS_DEVICE_ERROR;
 	}
+	if (!file_name || !control_buff)
+	{
+		printf("para error.\n");
+		return SYS_PARA_ERROR;
+	}
+	if (control_buff_len < 16 || control_buff_len > READ_DATA_LEN)
+	{
+		printf("para error.\n");
+		return SYS_PARA_ERROR;
+	}
 
-	memset((unsigned char*)(&m_packet), 0, sizeof(tran_packet_t));
-	memset((unsigned char*)(&a_packet), 0, sizeof(ack_packet_t));
+	size_t file_len_sz = strlen(file_name);
+	if (file_len_sz > READ_DATA_LEN || (9u + control_buff_len + static_cast<unsigned int>(file_len_sz)) > READ_DATA_LEN)
+	{
+		printf("para overflow error.\n");
+		return SYS_PARA_ERROR;
+	}
+	unsigned int file_len = static_cast<unsigned int>(file_len_sz);
 
-	file_len = strlen(file_name);
-	printf("file_len=%d\n",file_len);
-	printf("file_name=%s\n",file_name);
+	tran_packet_t m_packet;
+	ack_packet_t a_packet;
+	memset(&m_packet, 0, sizeof(tran_packet_t));
+	memset(&a_packet, 0, sizeof(ack_packet_t));
 
+	uint64_t time_s = get_tick_ms();
 
-	time_s = GetTickCount64();				
+	m_packet.hid_ep_id = HID_END_POINT;
+	m_packet.start_byte = TRAN_END_FRAME_HEDA;
+	m_packet.tran_type = TRAN_TYPE_CMD;
+	m_packet.err_code = 0;
+	m_packet.tran_index = 0;
+	m_packet.end_byte = TRAN_END_FRAME_TAIL;
 
-	m_packet.hid_ep_id    = HID_END_POINT;         //hid-endpoint
-	m_packet.start_byte   = TRAN_END_FRAME_HEDA; //start frame head byte
-	m_packet.tran_type    = TRAN_TYPE_CMD;         //trans data type
-	m_packet.err_code     = 0;
-	m_packet.tran_index   = 0;  
-	m_packet.end_byte     = TRAN_END_FRAME_TAIL;
-	//****************************************************************************
-	//cmd type
-	m_packet.tran_data[0] = cmd;
+	m_packet.tran_data[0] = static_cast<unsigned char>(cmd & 0xff);
 
-	//control para len and para.
-	m_packet.tran_data[1] = ((control_buff_len&0xff000000)>>24);
-	m_packet.tran_data[2] = ((control_buff_len&0x00ff0000)>>16);
-	m_packet.tran_data[3] = ((control_buff_len&0x0000ff00)>>8);
-	m_packet.tran_data[4] = ((control_buff_len&0x000000ff)>>0);
-	memcpy((unsigned char*)(&m_packet.tran_data[5]),control_buff,control_buff_len);
-	//****************************************************************************
+	m_packet.tran_data[1] = static_cast<unsigned char>((control_buff_len & 0xff000000u) >> 24);
+	m_packet.tran_data[2] = static_cast<unsigned char>((control_buff_len & 0x00ff0000u) >> 16);
+	m_packet.tran_data[3] = static_cast<unsigned char>((control_buff_len & 0x0000ff00u) >> 8);
+	m_packet.tran_data[4] = static_cast<unsigned char>((control_buff_len & 0x000000ffu) >> 0);
+	memcpy(&m_packet.tran_data[5], control_buff, control_buff_len);
 
-	//file name len and file name.
-	m_packet.tran_data[5+control_buff_len] = ((file_len&0xff000000)>>24);
-	m_packet.tran_data[6+control_buff_len] = ((file_len&0x00ff0000)>>16);
-	m_packet.tran_data[7+control_buff_len] = ((file_len&0x0000ff00)>>8);
-	m_packet.tran_data[8+control_buff_len] = ((file_len&0x000000ff)>>0);	
-	memcpy((unsigned char*)(&m_packet.tran_data[9+control_buff_len]),file_name,file_len);
-	//****************************************************************************
-
-	
-	//****************************************************************************
-	//crc calc
+	m_packet.tran_data[5 + control_buff_len] = static_cast<unsigned char>((file_len & 0xff000000u) >> 24);
+	m_packet.tran_data[6 + control_buff_len] = static_cast<unsigned char>((file_len & 0x00ff0000u) >> 16);
+	m_packet.tran_data[7 + control_buff_len] = static_cast<unsigned char>((file_len & 0x0000ff00u) >> 8);
+	m_packet.tran_data[8 + control_buff_len] = static_cast<unsigned char>((file_len & 0x000000ffu) >> 0);
+	if (file_len > 0)
+	{
+		memcpy(&m_packet.tran_data[9 + control_buff_len], file_name, file_len);
+	}
 
 	m_packet.tran_data_len = control_buff_len + file_len + 4 + 4 + 1;
-	m_packet.crc8 = crc8_calc((unsigned char*)(&m_packet), CRC_CALC_LEN);
-	//****************************************************************************
+	m_packet.crc8 = crc8_calc(reinterpret_cast<const unsigned char *>(&m_packet), CRC_CALC_LEN);
 
-	a_packet.err_code  = TRAN_ERR_NUKNOWN;
-	while(a_packet.err_code){
-		ret = hid_write(hid_handle, (unsigned char*)(&m_packet), HID_WRITE_BUFF_LEN);
-		if(ret == -1){
-			printf("device error.\n");
-			return SYS_DEVICE_ERROR;
-		}
-	
-		hid_read_timeout(hid_handle, (unsigned char*)(&a_packet), HID_READ_BUFF_LEN,100);
-		switch(a_packet.err_code){
-		case TRAN_NO_ERR:{
-	
-			break;
-		}
-		case TRAN_ERR_CRC:{
-	
-			break;
-		}		
-		case TRAN_ERR_HEAD:{
-	
-			break;
-		}		
-		case TRAN_ERR_NUKNOWN:{
-	
-			break;
-		}	
-		case TRAN_ERR_TIMEOUT:{
-			return SYS_FAILED;
-		}
-		default:break;
-		}
-		printf("tran_index=%d,data_len=%d,\n", m_packet.tran_index,m_packet.tran_data_len);
+	int ret = send_packet_with_ack(hid_handle, &m_packet, &a_packet);
+	if (ret != SYS_SUCCEED)
+	{
+		return ret;
 	}
-	
-    time_e = GetTickCount64();	
-	
-	printf("file trans succeed,time=%lld ms.\n",time_e - time_s);
 
+	uint64_t time_e = get_tick_ms();
+	printf("io control succeed, time=%llu ms.\n", static_cast<unsigned long long>(time_e - time_s));
 	return SYS_SUCCEED;
-
 }
 
-
-int hid_write_buff(  hid_device* hid_handle ,unsigned char *buff,const unsigned int buff_len ,unsigned int file_type)
+int hid_write_buff(hid_device *hid_handle, unsigned char *buff, const unsigned int buff_len, unsigned int file_type)
 {
-	int ret = -1;
-
-	unsigned char *src_buff = NULL;
-	
-	unsigned int  send_len = 0;
-
-	tran_packet_t m_packet;
-	ack_packet_t  a_packet;
-
-	unsigned long long time_s;
-	unsigned long long time_e;
-
-	if(!hid_handle){
+	if (!hid_handle)
+	{
 		printf("hid device error.\n");
 		return SYS_DEVICE_ERROR;
 	}
-
-	src_buff = buff;
-	send_len = buff_len;
-
-	memset((unsigned char*)(&m_packet), 0, sizeof(tran_packet_t));
-	memset((unsigned char*)(&a_packet), 0, sizeof(ack_packet_t));
-
-
-	time_s = GetTickCount64();				
-
-	m_packet.hid_ep_id    = HID_END_POINT;         //hid-endpoint
-	m_packet.start_byte   = TRAN_START_FRAME_HEDA; //start frame head byte
-	m_packet.tran_type    = file_type;         //trans data type
-	m_packet.err_code     = 0;
-	m_packet.tran_index   = 0;  
-	m_packet.end_byte     = TRAN_START_FRAME_TAIL;
-
-	while(send_len)
+	if (!buff && buff_len > 0)
 	{
-		if(send_len >= READ_DATA_LEN)
+		printf("para error.\n");
+		return SYS_PARA_ERROR;
+	}
+
+	unsigned char *src_buff = buff;
+	unsigned int send_len = buff_len;
+
+	tran_packet_t m_packet;
+	ack_packet_t a_packet;
+	memset(&m_packet, 0, sizeof(tran_packet_t));
+	memset(&a_packet, 0, sizeof(ack_packet_t));
+
+	uint64_t time_s = get_tick_ms();
+
+	m_packet.hid_ep_id = HID_END_POINT;
+	m_packet.start_byte = TRAN_START_FRAME_HEDA;
+	m_packet.tran_type = static_cast<unsigned char>(file_type & 0xff);
+	m_packet.err_code = 0;
+	m_packet.tran_index = 0;
+	m_packet.end_byte = TRAN_START_FRAME_TAIL;
+
+	while (send_len > 0)
+	{
+		memset(m_packet.tran_data, 0, sizeof(m_packet.tran_data));
+		unsigned int chunk = (send_len >= READ_DATA_LEN) ? READ_DATA_LEN : send_len;
+		memcpy(m_packet.tran_data, src_buff, chunk);
+		send_len -= chunk;
+		src_buff += chunk;
+
+		if (send_len == 0)
 		{
-			memcpy((unsigned char*)(&m_packet.tran_data),src_buff,READ_DATA_LEN);
-			send_len = send_len - READ_DATA_LEN;
-			src_buff = src_buff + READ_DATA_LEN;
-
-			if(send_len ==  0){
-				m_packet.start_byte   = TRAN_END_FRAME_HEDA; 
-				m_packet.end_byte	  = TRAN_END_FRAME_TAIL;
-			}
-			else{
-				m_packet.start_byte   = TRAN_START_FRAME_HEDA;
-				m_packet.end_byte	  = TRAN_START_FRAME_TAIL;
-			}
-
-			m_packet.tran_data_len = READ_DATA_LEN;
-			m_packet.tran_index ++; 
-			m_packet.crc8 = crc8_calc((unsigned char*)(&m_packet), CRC_CALC_LEN);
-
-			a_packet.err_code  = TRAN_ERR_NUKNOWN;
-			while(a_packet.err_code){
-				ret = hid_write(hid_handle, (unsigned char*)(&m_packet), HID_WRITE_BUFF_LEN);
-				if(ret == -1){
-					printf("device error.\n");
-					return SYS_DEVICE_ERROR;
-				}
-
-				hid_read_timeout(hid_handle, (unsigned char*)(&a_packet), HID_READ_BUFF_LEN,100);
-				switch(a_packet.err_code){
-				case TRAN_NO_ERR:{
-			
-					break;
-				}
-				case TRAN_ERR_CRC:{
-			
-					break;
-				}		
-				case TRAN_ERR_HEAD:{
-			
-					break;
-				}		
-				case TRAN_ERR_NUKNOWN:{
-			
-					break;
-				}	
-				case TRAN_ERR_TIMEOUT:{
-					return SYS_FAILED;
-				}
-				default:break;
-				}
-				printf("tran_index=%d,data_len=%d,\n", m_packet.tran_index,m_packet.tran_data_len);
-			}			
+			m_packet.start_byte = TRAN_END_FRAME_HEDA;
+			m_packet.end_byte = TRAN_END_FRAME_TAIL;
 		}
 		else
 		{
-			memcpy((unsigned char*)(&m_packet.tran_data),src_buff,send_len);
+			m_packet.start_byte = TRAN_START_FRAME_HEDA;
+			m_packet.end_byte = TRAN_START_FRAME_TAIL;
+		}
 
-			m_packet.tran_data_len = send_len;
-			m_packet.start_byte    = TRAN_END_FRAME_HEDA; //start frame head byte
-			m_packet.end_byte	   = TRAN_END_FRAME_TAIL; //start frame head byte
-			m_packet.tran_index++;
-			m_packet.crc8 = crc8_calc((unsigned char*)(&m_packet), CRC_CALC_LEN);
-			
-			a_packet.err_code  = TRAN_ERR_NUKNOWN;
-			while(a_packet.err_code){
-				ret = hid_write(hid_handle, (unsigned char*)(&m_packet), HID_WRITE_BUFF_LEN);
-				if(ret == -1){
-					printf("device error.\n");
-					return SYS_DEVICE_ERROR;
-				}
-				hid_read_timeout(hid_handle, (unsigned char*)(&a_packet), HID_READ_BUFF_LEN,100);
-				switch(a_packet.err_code){
-				case TRAN_NO_ERR:{
-			
-					break;
-				}
-				case TRAN_ERR_CRC:{
-			
-					break;
-				}		
-				case TRAN_ERR_HEAD:{
-			
-					break;
-				}		
-				case TRAN_ERR_NUKNOWN:{
-			
-					break;
-				}	
-				case TRAN_ERR_TIMEOUT:{
-					return SYS_FAILED;
-				}
-				default:break;
-				}
+		m_packet.tran_data_len = chunk;
+		m_packet.tran_index++;
+		m_packet.crc8 = crc8_calc(reinterpret_cast<const unsigned char *>(&m_packet), CRC_CALC_LEN);
 
-				hid_error(hid_handle);
-				printf("tran_index=%d,data_len=%d,\n", m_packet.tran_index,m_packet.tran_data_len);
-			}
-
-			send_len = 0;
+		int ret = send_packet_with_ack(hid_handle, &m_packet, &a_packet);
+		if (ret != SYS_SUCCEED)
+		{
+			return ret;
 		}
 	}
 
-    time_e = GetTickCount64();	
-	
-	printf("file trans succeed,time=%lld ms.\n",time_e - time_s);
-
+	uint64_t time_e = get_tick_ms();
+	printf("buff trans succeed, time=%llu ms.\n", static_cast<unsigned long long>(time_e - time_s));
 	return SYS_SUCCEED;
-
 }
 
-
-int hid_write_file(hid_device* hid_handle ,const char *full_path,const char *file_name,unsigned int file_type)
+int hid_write_file(hid_device *hid_handle, const char *full_path, const char *file_name, unsigned int file_type)
 {
-	int ret = -1;
-	FILE * fp_png = NULL;
-	unsigned int  name_len  = 0;
-	unsigned int  file_size = 0;
-	unsigned int  send_size = 0;
-
-	tran_packet_t m_packet;
-	ack_packet_t  a_packet;
-
-	unsigned long long time_s;
-	unsigned long long time_e;
-
-	unsigned long long cnt = 0;
-
-	if(!hid_handle){
+	if (!hid_handle)
+	{
 		printf("hid device error.\n");
 		return SYS_DEVICE_ERROR;
 	}
+	if (!full_path || !file_name)
+	{
+		printf("para error.\n");
+		return SYS_PARA_ERROR;
+	}
 
-	memset((unsigned char*)(&m_packet), 0, sizeof(tran_packet_t));
-	memset((unsigned char*)(&a_packet), 0, sizeof(ack_packet_t));
+	size_t name_len_sz = strlen(file_name);
+	if (name_len_sz > READ_DATA_LEN)
+	{
+		printf("file_name too long.\n");
+		return SYS_PARA_ERROR;
+	}
+	unsigned int name_len = static_cast<unsigned int>(name_len_sz);
 
-	fp_png = fopen(full_path,"rb");
-	if(fp_png == NULL){
-		printf("no file,%s\n",full_path);		
+	FILE *fp_png = fopen(full_path, "rb");
+	if (fp_png == NULL)
+	{
+		printf("no file, %s\n", full_path);
 		return SYS_NO_FILE;
 	}
 
-	fseek(fp_png,0,SEEK_END);
-	file_size = ftell(fp_png);
-	fseek(fp_png,0,SEEK_SET);
+	if (fseek(fp_png, 0, SEEK_END) != 0)
+	{
+		fclose(fp_png);
+		return SYS_FAILED;
+	}
+	long fsize_l = ftell(fp_png);
+	if (fsize_l < 0 || fseek(fp_png, 0, SEEK_SET) != 0)
+	{
+		fclose(fp_png);
+		return SYS_FAILED;
+	}
+	unsigned int file_size = static_cast<unsigned int>(fsize_l);
+	unsigned int send_size = 0;
 
+	tran_packet_t m_packet;
+	ack_packet_t a_packet;
+	memset(&m_packet, 0, sizeof(tran_packet_t));
+	memset(&a_packet, 0, sizeof(ack_packet_t));
 
-	time_s = GetTickCount64();				
+	uint64_t time_s = get_tick_ms();
 
-	name_len = strlen(file_name);
-	
-	printf("name_len=%d,filename=%s\n",name_len, file_name);
-
-	m_packet.hid_ep_id    = HID_END_POINT;         //hid-endpoint
-	m_packet.start_byte   = TRAN_START_FRAME_HEDA; //start frame head byte
-	m_packet.tran_type    = file_type;         //trans data type
-	m_packet.err_code     = 0;
-	m_packet.tran_index   = 0;  
+	m_packet.hid_ep_id = HID_END_POINT;
+	m_packet.start_byte = TRAN_START_FRAME_HEDA;
+	m_packet.tran_type = static_cast<unsigned char>(file_type & 0xff);
+	m_packet.err_code = 0;
+	m_packet.tran_index = 0;
 	m_packet.tran_data_len = name_len;
-	
-	memcpy((unsigned char*)(&m_packet.tran_data),file_name,name_len);
+	memcpy(m_packet.tran_data, file_name, name_len);
+	m_packet.crc8 = crc8_calc(reinterpret_cast<const unsigned char *>(&m_packet), CRC_CALC_LEN);
+	m_packet.end_byte = TRAN_START_FRAME_TAIL;
 
-	m_packet.crc8 = crc8_calc((unsigned char*)(&m_packet),CRC_CALC_LEN);
-	printf("crc8=0x%x\n",m_packet.crc8);
-
-	m_packet.end_byte  = TRAN_START_FRAME_TAIL;
-
-	a_packet.err_code  = TRAN_ERR_NUKNOWN;
-	while(a_packet.err_code){
-		ret = hid_write(hid_handle, (unsigned char*)(&m_packet), HID_WRITE_BUFF_LEN);
-		if(ret == -1){
-			printf("device error.\n");
-			fclose(fp_png);
-			fp_png = NULL;
-			return SYS_DEVICE_ERROR;
-		}
-		hid_read(hid_handle, (unsigned char*)(&a_packet), HID_READ_BUFF_LEN);
-	    switch(a_packet.err_code){
-		case TRAN_NO_ERR:{
-
-			break;
-		}
-		case TRAN_ERR_CRC:{
-
-			break;
-		}		
-		case TRAN_ERR_HEAD:{
-
-			break;
-		}		
-		case TRAN_ERR_NUKNOWN:{
-
-			break;
-		}	
-		case TRAN_ERR_TIMEOUT:{
-			fclose(fp_png);
-			fp_png = NULL;
-			return SYS_FAILED;
-		}
-		default:break;
-		}
-		printf("tran_index=%d,data_len=%d,\n", m_packet.tran_index,m_packet.tran_data_len);
+	int ret = send_packet_with_ack(hid_handle, &m_packet, &a_packet);
+	if (ret != SYS_SUCCEED)
+	{
+		fclose(fp_png);
+		return ret;
 	}
 
-	while(!feof(fp_png))
+	while (!feof(fp_png))
 	{
-		ret = fread((unsigned char*)(&m_packet.tran_data),1,READ_DATA_LEN,fp_png);
-
-		send_size = send_size + ret;
-
-		if(ret == READ_DATA_LEN) 
+		memset(m_packet.tran_data, 0, sizeof(m_packet.tran_data));
+		size_t nread = fread(m_packet.tran_data, 1, READ_DATA_LEN, fp_png);
+		if (nread == 0 && ferror(fp_png))
 		{
-			if(send_size ==  file_size){
-				m_packet.start_byte   = TRAN_END_FRAME_HEDA; 
-				m_packet.end_byte	  = TRAN_END_FRAME_TAIL;
-			}
-			else{
-				m_packet.start_byte   = TRAN_START_FRAME_HEDA;
-				m_packet.end_byte	  = TRAN_START_FRAME_TAIL;
-			}		
-
-			m_packet.tran_data_len = READ_DATA_LEN;
-			m_packet.tran_index ++; 
-			m_packet.crc8 = crc8_calc((unsigned char*)(&m_packet), CRC_CALC_LEN);
-
-			a_packet.err_code  = TRAN_ERR_NUKNOWN;
-			while(a_packet.err_code){
-				ret = hid_write(hid_handle, (unsigned char*)(&m_packet), HID_WRITE_BUFF_LEN);
-				if(ret == -1){
-					printf("device error.\n");
-					fclose(fp_png);
-					fp_png = NULL;
-					return SYS_DEVICE_ERROR;
-				}
-				hid_read_timeout(hid_handle, (unsigned char*)(&a_packet), HID_READ_BUFF_LEN,100);
-				switch(a_packet.err_code){
-				case TRAN_NO_ERR:{
-			
-					break;
-				}
-				case TRAN_ERR_CRC:{
-			
-					break;
-				}		
-				case TRAN_ERR_HEAD:{
-			
-					break;
-				}		
-				case TRAN_ERR_NUKNOWN:{
-			
-					break;
-				}	
-				case TRAN_ERR_TIMEOUT:{
-					fclose(fp_png);
-					fp_png = NULL;
-					return SYS_FAILED;
-				}
-				default:break;
-				}
-				printf("tran_index=%d,data_len=%d,\n", m_packet.tran_index,m_packet.tran_data_len);
-			}
+			fclose(fp_png);
+			return SYS_FAILED;
 		}
-		else {
-			m_packet.tran_data_len = ret;
-			m_packet.start_byte = TRAN_END_FRAME_HEDA; //start frame head byte
-			m_packet.end_byte   = TRAN_END_FRAME_TAIL; //start frame head byte
-			m_packet.tran_index++;
-			m_packet.crc8 = crc8_calc((unsigned char*)(&m_packet), CRC_CALC_LEN);
+		if (nread == 0 && feof(fp_png))
+		{
+			break;
+		}
 
-			a_packet.err_code  = TRAN_ERR_NUKNOWN;
-			while(a_packet.err_code){
-				ret = hid_write(hid_handle, (unsigned char*)(&m_packet), HID_WRITE_BUFF_LEN);
-				if(ret == -1){
-					printf("device error.\n");
-					fclose(fp_png);
-					fp_png = NULL;
-					return SYS_DEVICE_ERROR;
-				}
-				hid_read_timeout(hid_handle, (unsigned char*)(&a_packet), HID_READ_BUFF_LEN,100);
-				switch(a_packet.err_code){
-				case TRAN_NO_ERR:{
-			
-					break;
-				}
-				case TRAN_ERR_CRC:{
-			
-					break;
-				}		
-				case TRAN_ERR_HEAD:{
-			
-					break;
-				}		
-				case TRAN_ERR_NUKNOWN:{
-			
-					break;
-				}	
-				case TRAN_ERR_TIMEOUT:{
-					fclose(fp_png);
-					fp_png = NULL;
-					return SYS_FAILED;
-				}
-				default:break;
-				}
-				printf("tran_index=%d,data_len=%d,\n", m_packet.tran_index,m_packet.tran_data_len);
-			}
+		send_size += static_cast<unsigned int>(nread);
+
+		if (nread == READ_DATA_LEN && send_size < file_size)
+		{
+			m_packet.start_byte = TRAN_START_FRAME_HEDA;
+			m_packet.end_byte = TRAN_START_FRAME_TAIL;
+		}
+		else
+		{
+			m_packet.start_byte = TRAN_END_FRAME_HEDA;
+			m_packet.end_byte = TRAN_END_FRAME_TAIL;
+		}
+
+		m_packet.tran_data_len = static_cast<unsigned int>(nread);
+		m_packet.tran_index++;
+		m_packet.crc8 = crc8_calc(reinterpret_cast<const unsigned char *>(&m_packet), CRC_CALC_LEN);
+
+		ret = send_packet_with_ack(hid_handle, &m_packet, &a_packet);
+		if (ret != SYS_SUCCEED)
+		{
+			fclose(fp_png);
+			return ret;
 		}
 	}
 
 	fclose(fp_png);
-	fp_png = NULL;
 
-    time_e = GetTickCount64();	
-	
-	printf("file trans succeed,time=%lld ms.\n",time_e - time_s);
-
+	uint64_t time_e = get_tick_ms();
+	printf("file trans succeed, time=%llu ms.\n", static_cast<unsigned long long>(time_e - time_s));
 	return SYS_SUCCEED;
-
 }
 
-
-int hmi_send_wifi_info(hid_device* hid_handle, const char* wifiname, const char* wifipasswd)
+int hmi_send_wifi_info(hid_device *hid_handle, const char *wifiname, const char *wifipasswd)
 {
-	int wifiname_len = 0;
-	int wifipwd_len = 0;
-
-	char control_buff[256] = { 0 };
-
-	if (!wifiname) {
+	if (!wifiname || !wifipasswd)
+	{
 		return -1;
 	}
 
-	if (!wifipasswd) {
+	size_t wifiname_len = strlen(wifiname);
+	size_t wifipwd_len = strlen(wifipasswd);
+	if (wifiname_len == 0 || wifipwd_len == 0)
+	{
 		return -1;
 	}
 
-	wifiname_len = strlen(wifiname);
-	wifipwd_len = strlen(wifipasswd);
-
-	if (wifiname_len <= 0)
-		return -1;
-
-	if (wifipwd_len <= 0) {
-		return -1;
+	char control_buff[256] = {0};
+	if (4 + wifiname_len + wifipwd_len > sizeof(control_buff))
+	{
+		printf("wifi credentials too long for control buffer.\n");
+		return SYS_PARA_ERROR;
 	}
 
-	memset(control_buff, 0, sizeof(control_buff));
-
-	control_buff[0] = ((wifiname_len >> 0) & 0xff);
-	control_buff[1] = ((wifiname_len >> 8) & 0xff);
-
-	control_buff[2] = ((wifipwd_len >> 0) & 0xff);
-	control_buff[3] = ((wifipwd_len >> 8) & 0xff);
+	control_buff[0] = static_cast<char>((wifiname_len >> 0) & 0xff);
+	control_buff[1] = static_cast<char>((wifiname_len >> 8) & 0xff);
+	control_buff[2] = static_cast<char>((wifipwd_len >> 0) & 0xff);
+	control_buff[3] = static_cast<char>((wifipwd_len >> 8) & 0xff);
 
 	memcpy(&control_buff[4], wifiname, wifiname_len);
 	memcpy(&control_buff[4 + wifiname_len], wifipasswd, wifipwd_len);
 
-	hid_io_control(hid_handle, CMD_WIFI_INFO, " ", control_buff, sizeof(control_buff));
-
-	return 0;
+	return hid_io_control(hid_handle, CMD_WIFI_INFO, " ", control_buff, sizeof(control_buff));
 }
 
-
-int hmi_del_all_file(hid_device* hid_handle)
+int hmi_del_all_file(hid_device *hid_handle)
 {
-	int wifiname_len = 0;
-	int wifipwd_len = 0;
+	char control_buff[256] = {0};
 
-	char control_buff[256] = { 0 };
+	// Preserved for firmware wire compatibility
+	control_buff[0] = static_cast<char>((0xaa >> 0) & 0xff);
+	control_buff[1] = static_cast<char>((0xbb >> 8) & 0xff);
+	control_buff[2] = static_cast<char>((0xcc >> 0) & 0xff);
+	control_buff[3] = static_cast<char>((0xdd >> 8) & 0xff);
 
-
-	memset(control_buff, 0, sizeof(control_buff));
-
-	control_buff[0] = ((0xaa >> 0) & 0xff);
-	control_buff[1] = ((0xbb >> 8) & 0xff);
-
-	control_buff[2] = ((0xcc >> 0) & 0xff);
-	control_buff[3] = ((0xdd >> 8) & 0xff);
-
-	hid_io_control(hid_handle, CMD_DELETE_FILE, " ", control_buff, sizeof(control_buff));
-
-	return 0;
+	return hid_io_control(hid_handle, CMD_DELETE_FILE, " ", control_buff, sizeof(control_buff));
 }
 
-
-
-int hmi_update_obj_var(hid_device* hid_handle)
+int hmi_update_obj_var(hid_device *hid_handle)
 {
+	unsigned int page_id = 0;
+	unsigned int elem_id = 6;
+	unsigned int data_type = HMI_OBJ_DATA_DEFAULT;
+	unsigned int elem_data_len = 3;
 
-	int i = 0;
-	unsigned int  page_id	 = 0;
-	unsigned int  elem_id	 = 0;
-	unsigned int  data_type  = 0;
-	unsigned int  elem_data_len   = 0;
-	
-	unsigned int  var0	 = 0;
-	unsigned int  var1	 = 0;
-	unsigned int  var2	 = 0;
-	unsigned int  var3	 = 0;
-	
-	char control_buff[24];
-	
-	memset(control_buff,0,sizeof(control_buff));
-	
-	srand(time(0));
-	var0 = rand()%100;
-	var1 = rand()%100;
-	var2 = rand()%100;
-	var3 = rand()%100;
+	char control_buff[24] = {0};
 
-	printf("var0=%d\n",var0);
-	printf("var1=%d\n",var1);
-	printf("var2=%d\n",var2);
-	printf("var3=%d\n",var3);
+	srand(static_cast<unsigned int>(time(NULL)));
+	unsigned int var0 = static_cast<unsigned int>(rand() % 100);
+	unsigned int var1 = static_cast<unsigned int>(rand() % 100);
+	unsigned int var2 = static_cast<unsigned int>(rand() % 100);
 
-	
-	page_id = 0;
-	elem_id = 6 ;
-	
-	data_type = HMI_OBJ_DATA_DEFAULT;
-	
-	elem_data_len = 3;
+	control_buff[0] = static_cast<char>((page_id >> 0) & 0xff);
+	control_buff[1] = static_cast<char>((page_id >> 8) & 0xff);
+	control_buff[2] = static_cast<char>((elem_id >> 0) & 0xff);
+	control_buff[3] = static_cast<char>((elem_id >> 8) & 0xff);
+	control_buff[4] = static_cast<char>((data_type >> 0) & 0xff);
+	control_buff[5] = static_cast<char>((data_type >> 8) & 0xff);
+	control_buff[6] = static_cast<char>((elem_data_len >> 0) & 0xff);
+	control_buff[7] = static_cast<char>((elem_data_len >> 8) & 0xff);
+	control_buff[8] = static_cast<char>((var0 >> 0) & 0xff);
+	control_buff[9] = static_cast<char>((var0 >> 8) & 0xff);
+	control_buff[10] = static_cast<char>((var1 >> 0) & 0xff);
+	control_buff[11] = static_cast<char>((var1 >> 8) & 0xff);
+	control_buff[12] = static_cast<char>((var2 >> 0) & 0xff);
+	control_buff[13] = static_cast<char>((var2 >> 8) & 0xff);
 
-	control_buff[0] = ((page_id>>0)&0xff);
-	control_buff[1] = ((page_id>>8)&0xff);
-
-	control_buff[2] = ((elem_id>>0)&0xff);
-	control_buff[3] = ((elem_id>>8)&0xff);
-
-	control_buff[4] = ((data_type>>0)&0xff);
-	control_buff[5] = ((data_type>>8)&0xff);
-
-	control_buff[6] = ((elem_data_len>>0)&0xff);
-	control_buff[7] = ((elem_data_len>>8)&0xff);
-
-	
-	control_buff[8] = ((var0>>0)&0xff);
-	control_buff[9] = ((var0>>8)&0xff);
-	
-	control_buff[10] = ((var1>>0)&0xff);
-	control_buff[11] = ((var1>>8)&0xff);
-	
-	control_buff[12] = ((var2>>0)&0xff);
-	control_buff[13] = ((var2>>8)&0xff);
-
-	hid_io_control(hid_handle,CMD_ELEM_UPDATE, " ", control_buff, sizeof(control_buff));
-	
-
-	return 0;
+	return hid_io_control(hid_handle, CMD_ELEM_UPDATE, " ", control_buff, sizeof(control_buff));
 }
 
-
-
-int hmi_update_obj_data(hid_device* hid_handle)
+int hmi_update_obj_data(hid_device *hid_handle)
 {
+	unsigned int page_id = 0;
+	unsigned int elem_id = 6;
+	unsigned int data_type = HMI_OBJ_DATA_BUFF;
+	unsigned int elem_data_len = 3;
 
-	int i = 0;
-	unsigned int  page_id	 = 0;
-	unsigned int  elem_id	 = 0;
-	unsigned int  data_type  = 0;
-	unsigned int  elem_data_len   = 0;
-	
-	unsigned int  var0	 = 0;
-	unsigned int  var1	 = 0;
-	unsigned int  var2	 = 0;
-	unsigned int  var3	 = 0;
-	
-	char control_buff[24];
-	
-	memset(control_buff,0,sizeof(control_buff));
-	
-	srand(time(0));
-	var0 = rand()%100;
-	var1 = rand()%100;
-	var2 = rand()%100;
-	var3 = rand()%100;
+	char control_buff[24] = {0};
 
-	printf("var0=%d\n",var0);
-	printf("var1=%d\n",var1);
-	printf("var2=%d\n",var2);
-	printf("var3=%d\n",var3);
+	srand(static_cast<unsigned int>(time(NULL)));
+	unsigned int var0 = static_cast<unsigned int>(rand() % 100);
 
-	
+	control_buff[0] = static_cast<char>((page_id >> 0) & 0xff);
+	control_buff[1] = static_cast<char>((page_id >> 8) & 0xff);
+	control_buff[2] = static_cast<char>((elem_id >> 0) & 0xff);
+	control_buff[3] = static_cast<char>((elem_id >> 8) & 0xff);
+	control_buff[4] = static_cast<char>((data_type >> 0) & 0xff);
+	control_buff[5] = static_cast<char>((data_type >> 8) & 0xff);
+	control_buff[6] = static_cast<char>((elem_data_len >> 0) & 0xff);
+	control_buff[7] = static_cast<char>((elem_data_len >> 8) & 0xff);
 
-	
-	page_id = 0;
-	elem_id = 6 ;
-	
-	data_type = HMI_OBJ_DATA_BUFF;
-	
-	elem_data_len = 3;
-
-	control_buff[0] = ((page_id>>0)&0xff);
-	control_buff[1] = ((page_id>>8)&0xff);
-
-	control_buff[2] = ((elem_id>>0)&0xff);
-	control_buff[3] = ((elem_id>>8)&0xff);
-
-	control_buff[4] = ((data_type>>0)&0xff);
-	control_buff[5] = ((data_type>>8)&0xff);
-
-	control_buff[6] = ((elem_data_len>>0)&0xff);
-	control_buff[7] = ((elem_data_len>>8)&0xff);
-
-	switch(i){
-	case 0:{
-		sprintf(control_buff+8,"内存:%d%",var0);
-		break;
-	}
-	case 1:{
-		sprintf(control_buff+8,"CPU:%d%",var1);
-		break;
-	}
-	case 2:{
-		sprintf(control_buff+8,"NET:%d%",var2);
-		break;
-	}
-	case 3:{
-		sprintf(control_buff+8,"磁盘:%d%",var3);	
-		break;
-	}
-	default:break;
-	}
-
-	hid_io_control(hid_handle,CMD_ELEM_UPDATE, " ", control_buff, sizeof(control_buff));
-	
-
-	return 0;
+	snprintf(control_buff + 8, sizeof(control_buff) - 8, "mem:%u%%", var0);
+	return hid_io_control(hid_handle, CMD_ELEM_UPDATE, " ", control_buff, sizeof(control_buff));
 }

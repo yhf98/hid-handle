@@ -1,21 +1,63 @@
 {
   "name": "hid-handle",
-  "main": "./main.js",
-  "version": "1.25.1",
-  "description": "hid-handle - Write data to USB HID devices from Node.js",
+  "version": "1.28.0",
+  "description": "hid-handle - Universal cross-board Node.js N-API native addon for USB HID devices and HMI displays",
+  "main": "main.js",
+  "types": "index.d.ts",
+  "bin": {
+    "hid-handle": "./bin/hid-handle.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./main.js",
+      "default": "./main.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "gypfile": true,
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "bin/",
+    "prebuilds/",
+    "main.js",
+    "index.d.ts",
+    "binding.gyp",
+    "lib/",
+    "src/",
+    "hidapi/",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md",
+    "docs/",
+    "LICENSE"
+  ],
   "scripts": {
-    "build": "node-gyp clean configure build",
+    "install": "node-gyp-build",
+    "build": "node-gyp rebuild",
+    "build:prebuild": "prebuildify --napi --strip",
     "clean": "node-gyp clean",
-    "configure": "node-gyp configure",
-    "rebuild": "node-gyp rebuild",
-    "test": "node ./test.js"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [
     "hid",
+    "usb-hid",
+    "hidapi",
+    "stm32",
+    "esp32",
+    "rp2040",
+    "usb-gadget",
+    "hmi",
+    "node-addon-api",
+    "prebuildify",
     "hid-handle"
   ],
   "author": {
-    "name": "Yao hengfeng",   
+    "name": "Yao hengfeng",
     "email": "1921934563@qq.com",
     "url": "https://github.com/yhf98"
   },
@@ -28,8 +70,12 @@
   },
   "license": "MIT",
   "dependencies": {
-    "bindings": "^1.5.0",
-    "node-addon-api": "^5.0.0",
-    "string-random": "^0.1.3"
+    "node-addon-api": "^8.3.0",
+    "node-gyp-build": "^4.8.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "prebuildify": "^6.0.1",
+    "typescript": "^5.7.0"
   }
 }

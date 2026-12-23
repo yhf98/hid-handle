@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry-run prebuild matrix only (skip npm publish & GitHub Release)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  prebuild:
+    name: Prebuild (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS arm64
+            os: macos-14
+            artifact: prebuilds-darwin-arm64
+          - label: macOS x64
+            os: macos-15-intel
+            artifact: prebuilds-darwin-x64
+          - label: Windows x64
+            os: windows-latest
+            artifact: prebuilds-win32-x64
+          - label: Linux x64
+            os: ubuntu-latest
+            artifact: prebuilds-linux-x64
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+            artifact: prebuilds-linux-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Linux HID dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libusb-1.0-0-dev pkg-config
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build N-API prebuild binary
+        run: npm run build:prebuild
+
+      - name: Run tests against prebuild
+        run: npm test
+
+      - name: Upload prebuild artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: prebuilds/
+          if-no-files-found: error
+
+  publish:
+    name: Verify, Publish to npm & Create GitHub Release
+    needs: prebuild
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download all platform prebuilds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilds-*
+          path: prebuilds
+          merge-multiple: true
+
+      - name: Inspect bundled prebuilds
+        run: ls -laR prebuilds
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Verify npm package contents
+        run: npm pack --dry-run
+
+      - name: Pack release tarball
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: npm pack
+
+      - name: Publish to npm
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            hid-handle-*.tgz

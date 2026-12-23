@@ -1,23 +1,28 @@
-
-
-#include "stdio.h"
+#include <stddef.h>
 #include "list.h"
-
-
 
 void slist_init(slist_t *l)
 {
+    if (!l) {
+        return;
+    }
     l->next = NULL;
 }
 
 void slist_add_head(slist_t *l, slist_t *n)
 {
+    if (!l || !n) {
+        return;
+    }
     n->next = l->next;
     l->next = n;
 }
 
 void slist_add_tail(slist_t *l, slist_t *n)
 {
+    if (!l || !n) {
+        return;
+    }
     while (l->next) {
         l = l->next;
     }
@@ -29,8 +34,11 @@ void slist_add_tail(slist_t *l, slist_t *n)
 
 void slist_insert(slist_t *l, slist_t *next, slist_t *n)
 {
+    if (!l || !n) {
+        return;
+    }
     if (!next) {
-        slist_add_tail(next, l);
+        slist_add_tail(l, n);
         return;
     }
 
@@ -38,21 +46,22 @@ void slist_insert(slist_t *l, slist_t *next, slist_t *n)
         if (l->next == next) {
             l->next = n;
             n->next = next;
+            return;
         }
-
         l = l->next;
     }
 }
 
 slist_t *slist_remove(slist_t *l, slist_t *n)
 {
-    /* remove slist head */
+    if (!l || !n) {
+        return l;
+    }
     while (l->next && l->next != n) {
         l = l->next;
     }
 
-    /* remove node */
-    if (l->next != (slist_t *)0) {
+    if (l->next != NULL) {
         l->next = l->next->next;
     }
 
@@ -62,7 +71,7 @@ slist_t *slist_remove(slist_t *l, slist_t *n)
 unsigned int slist_len(const slist_t *l)
 {
     unsigned int len = 0;
-    const slist_t *list = l->next;
+    const slist_t *list = l ? l->next : NULL;
 
     while (list != NULL) {
         list = list->next;
@@ -74,24 +83,29 @@ unsigned int slist_len(const slist_t *l)
 
 unsigned int slist_contains(slist_t *l, slist_t *n)
 {
+    if (!l || !n) {
+        return 0;
+    }
     while (l->next) {
         if (l->next == n) {
-            return 0;
+            return 1;
         }
-
         l = l->next;
     }
 
-    return 1;
+    return 0;
 }
 
 slist_t *slist_head(slist_t *l)
 {
-    return l->next;
+    return l ? l->next : NULL;
 }
 
 slist_t *slist_tail(slist_t *l)
 {
+    if (!l) {
+        return NULL;
+    }
     while (l->next) {
         l = l->next;
     }
@@ -101,12 +115,10 @@ slist_t *slist_tail(slist_t *l)
 
 slist_t *slist_next(slist_t *n)
 {
-    return n->next;
+    return n ? n->next : NULL;
 }
 
 int slist_isempty(slist_t *l)
 {
-    return l->next == NULL;
+    return (!l || l->next == NULL);
 }
-
-

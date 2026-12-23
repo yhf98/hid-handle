@@ -38,7 +38,7 @@
   "scripts": {
     "install": "node-gyp-build",
     "build": "node-gyp rebuild",
-    "build:prebuild": "prebuildify --napi --strip",
+    "build:prebuild": "prebuildify --napi --strip -t 22.0.0",
     "clean": "node-gyp clean",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test test/*.test.js"

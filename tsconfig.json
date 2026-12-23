@@ -12,6 +12,6 @@
   },
   "include": [
     "index.d.ts",
-    "test/types.test.ts"
+    "types/typecheck.ts"
   ]
 }

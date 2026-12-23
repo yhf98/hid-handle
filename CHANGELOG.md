@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Exposed `"bin": { "hid-handle": "./bin/hid-handle.js" }` supporting `list`, `profiles`, `watch`, and `probe` commands (all with `--json` output).
 - **Prebuilt Binaries & Strict TypeScript CI**:
   - Switched addon loader from `bindings` to `node-gyp-build` and added `prebuildify` (`npm run build:prebuild`) plus multi-platform prebuild matrix in `.github/workflows/release.yml` (macOS arm64/x64, Windows x64, Linux x64/arm64).
-  - Added explicit `package.json` `"exports"` map, `tsconfig.json`, `test/types.test.ts`, and `npm run typecheck` (`tsc --noEmit`) in CI.
+  - Added explicit `package.json` `"exports"` map, `tsconfig.json`, `types/typecheck.ts`, and `npm run typecheck` (`tsc --noEmit`) in CI.
   - Added `test/streaming-and-cli.test.js`.
 
 ### Changed

@@ -20,7 +20,7 @@
   - 新增 `"bin": { "hid-handle": "./bin/hid-handle.js" }`，提供 `list`、`profiles`、`watch`、`probe` 终端子命令（全部支持 `--json` 输出）。
 - **多平台预编译二进制与严格 TypeScript CI**：
   - 将底层加载器从 `bindings` 切换为 `node-gyp-build`，引入 `prebuildify`（`npm run build:prebuild`），并在 `.github/workflows/release.yml` 中配置 macOS arm64/x64、Windows x64、Linux x64/arm64 预编译发布矩阵。
-  - 新增 `package.json` `"exports"` 映射、`tsconfig.json`、`test/types.test.ts` 与 CI 中的 `npm run typecheck`（`tsc --noEmit`）。
+  - 新增 `package.json` `"exports"` 映射、`tsconfig.json`、`types/typecheck.ts` 与 CI 中的 `npm run typecheck`（`tsc --noEmit`）。
   - 新增 `test/streaming-and-cli.test.js`。
 
 ### 变更

@@ -1,6 +1,6 @@
 {
   "name": "hid-handle",
-  "version": "1.28.0",
+  "version": "1.29.0",
   "description": "hid-handle - Universal cross-board Node.js N-API native addon for USB HID devices and HMI displays",
   "main": "main.js",
   "types": "index.d.ts",
